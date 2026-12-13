@@ -1,44 +1,58 @@
 import {TABLES,airtableRequest,cleanRecord,json,publicError,readJson} from './_airtable.mjs';
+import {CURRENT_RESEARCH_PROMPT_VERSION} from './_production-contract.mjs';
 const titleCaseAllWords=v=>String(v||'').trim().replace(/(^|[\s—–:/([{])([a-z])/g,(m,p,c)=>p+c.toUpperCase());
-import {cleanUrl,createResponse,outputText,parseJsonText} from './_openai.mjs';
+import {cleanUrl,createResponse,createJsonResponse,outputText,parseJsonText,resolveConfiguredModel,listAccessibleModels} from './_openai.mjs';
+import {editorialQualityAssessment,sourceClaimRelevance} from './_editorial-quality.mjs';
+import {briefEvidenceContract} from './_factory-contract-core.mjs';
+import {moneyTraceability,extractMoneyTokens,normalizeMoneyToken,moneyClaimValue} from './_qa-contract-core.mjs';
 
 const ALLOWED_CLASSES=new Set(['A — Question Only','B — Light Proof','C — Evidence Heavy']);
 const value=(f,k)=>f?.[k]??'';
 
-const TOTAL_BUDGET_MS=110000;
+const TOTAL_BUDGET_MS=240000;
 const RECOVERY_BUDGET_MS=65000;
-const RELEASE_VERSION='3.9.4';
-const WRITER_PROMPT_VERSION='TRAIL-BLAZE-HUMAN-VOICE-v1';
+const RELEASE_VERSION='3.42.1';
+const WRITER_PROMPT_VERSION='TRAIL-BLAZE-HUMAN-VOICE-v3-QUALITY-ENFORCED';
+
+const WRITER_FALLBACK_PRIORITY=['gpt-5.6-luna','gpt-5.6-terra','gpt-5.6','gpt-4.1-mini','gpt-4.1','gpt-4o-mini','gpt-4o'];
+function writerRetryableTransportError(error){return Number(error?.status||0)===408||error?.code==='OPENAI_TIMEOUT'||/timed out|timeout|abort|network|fetch failed/i.test(String(error?.message||error||''))}
+async function alternateWriterModel(failedModel=''){
+  try{
+    const available=await listAccessibleModels();
+    const failed=String(failedModel||'').trim();
+    return WRITER_FALLBACK_PRIORITY.find(m=>m!==failed&&available.includes(m))||available.find(m=>m!==failed&&/^(?:gpt-5(?:\.|-|$)|gpt-4\.1(?:-|$)|gpt-4o(?:-|$)|o[34](?:-|$))/i.test(m)&&!/audio|realtime|transcribe|tts|search-preview|image|embedding|moderation/i.test(m))||'';
+  }catch{return ''}
+}
+async function createWriterResponseWithFallback({input,writerModel,timeoutMs=50000,traceLine=()=>{},log=()=>{}}={}){
+  try{return await createResponse({input,useWeb:false,model:writerModel,timeoutMs})}
+  catch(error){
+    if(!writerRetryableTransportError(error))throw error;
+    const fallback=await alternateWriterModel(writerModel);
+    if(!fallback)throw error;
+    traceLine('Writer transport fallback','START',`${writerModel||'configured'} → ${fallback}`);
+    log('writer_transport_fallback_started',{from:writerModel||'',to:fallback,reason:String(error?.message||error).slice(0,180)});
+    const response=await createResponse({input,useWeb:false,model:fallback,timeoutMs});
+    traceLine('Writer transport fallback','DONE',fallback);
+    log('writer_transport_fallback_completed',{model:response._model_used||fallback});
+    return response;
+  }
+}
+
 
 function publicationContext(fields={}){
   const supplied=String(fields.__publicationName||fields['Publication Name']||'').trim();
-  const blob=[value(fields,'Section Title'),value(fields,'Core Reader Question'),value(fields,'Local Proof Needed'),value(fields,'Notes')].join(' ').toLowerCase();
-  let name=supplied,area='',country='England',councilDomain='',policeDomain='',visitDomain='';
-
-  // v3.18.25: publication identity is authoritative. Never infer Cambridge Taste Trail
-  // as Cambridgeshire merely because article copy contains the county name.
-  if(supplied){
-    area=supplied.replace(/\s+(Spotlight|Taste Trail|Pet Insider|Home Seller Insider|Business Pulse).*$/i,'').trim();
-    name=supplied;
+  const explicitArea=String(fields.__publicationArea||'').trim();
+  const explicitCountry=String(fields.__publicationCountry||'').trim();
+  const blob=[value(fields,'Section Title'),value(fields,'Core Reader Question'),value(fields,'Local Proof Needed')].join(' ').trim();
+  let name=supplied||'Publication',area=explicitArea,country=explicitCountry;
+  if(!area&&supplied){
+    area=supplied.replace(/\s+(Spotlight|Taste Trail|Pet Insider|Home Seller Insider|Property Investor Insider|Business Pulse|Newsletter).*$/i,'').trim()||supplied;
   }
-  if(!area){
-    if(/peterborough/.test(blob))area='Peterborough';
-    else if(/cambridgeshire/.test(blob))area='Cambridgeshire';
-    else if(/cambridge/.test(blob))area='Cambridge';
-    else if(/north norfolk/.test(blob))area='North Norfolk';
-    else if(/norwich/.test(blob))area='Norwich';
-    else if(/norfolk/.test(blob))area='Norfolk';
-    else area='the publication area';
-    name=name||area;
-  }
-
-  const areaLower=area.toLowerCase();
-  if(areaLower==='peterborough'){councilDomain='peterborough.gov.uk';policeDomain='cambs.police.uk';visitDomain='visitpeterborough.com';}
-  else if(areaLower==='cambridgeshire'||areaLower==='cambridge'){councilDomain='cambridgeshire.gov.uk';policeDomain='cambs.police.uk';visitDomain='visitcambridge.org';}
-  else if(/norfolk|norwich/.test(areaLower)){councilDomain='norfolk.gov.uk';policeDomain='norfolk.police.uk';visitDomain='visitnorfolk.com';}
-  return {name,area,country,location:`${area}, ${country}`,councilDomain,policeDomain,visitDomain};
+  if(!area)area='the publication area';
+  // Publication identity is supplied by Factory and is never inferred from article copy.
+  // Country/region are optional metadata, so the engine remains portable worldwide.
+  return {name,area,country,location:[area,country].filter(Boolean).join(', '),councilDomain:'',policeDomain:'',visitDomain:'',briefContext:blob};
 }
-
 function localityAnchors(fields={},ctx=publicationContext(fields)){
   const anchors=new Set();
   const add=v=>{const x=String(v||'').trim();if(x&&x!=='the publication area')anchors.add(x.toLowerCase())};
@@ -105,18 +119,20 @@ function inferredArticleMode(fields={}){
   const blob=`${title} ${q}`.toLowerCase();
   if(/\b(five|six|seven|eight|nine|ten|\d+)\b.*\b(places|ways|things|applications|pubs|restaurants|takeaways|attractions|ideas)|\blist\b|round[- ]?up/.test(blob))return 'LIST / ROUND-UP';
   if(/\b(sold|sale|collapsed|administration|administrator|council shake|reorganisation|delayed|decision|latest|today|rates today|what happens next|taxpayers?|announced|approved|refused)\b/.test(blob))return 'NEWS EXPLAINER';
-  if(/\b(best|worth (?:the )?(?:trip|journey)|recommend|recommendation|underrated|better than people expect|takeaway|restaurant|pub|attraction|hidden gem|where should|which .* worth|loyal following|keeps? people going back)\b/.test(blob))return 'RECOMMENDATION / DISCOVERY';
+  if(/\b(best|best for|where(?:'|’)?s best|where is best|where .* go|night out|cocktails?|bars?|nightlife|worth (?:the )?(?:trip|journey)|recommend|recommendation|underrated|better than people expect|takeaway|restaurant|pub|attraction|hidden gem|where should|which .* worth|loyal following|keeps? people going back)\b/.test(blob))return 'RECOMMENDATION / DISCOVERY';
   if(/better or worse|changed most|frustrat|debate|should .* be|what do people think/.test(blob))return 'DEBATE / READER VOICE';
   if(/mortgage|money|saving|should i|should you|how should|what should|advice|buyer|remortgage|health|pet|motoring/.test(blob))return 'CONVERSATION ADVICE';
   return 'PRACTICAL SERVICE';
 }
 function articleMode(fields={}){
+  const factoryOverride=normaliseWritingMode(fields.__factoryArticleMode||'');
+  if(factoryOverride)return factoryOverride;
   const notes=String(value(fields,'Notes')||'');
   const explicit=normaliseWritingMode((notes.match(/Writing mode:\s*([^\n]+)/i)||[])[1]||value(fields,'Writing Mode')||'');
   const inferred=inferredArticleMode(fields);
   if(!explicit)return inferred;
   const blob=[value(fields,'Section Title'),value(fields,'Core Reader Question')].join(' ').toLowerCase();
-  const strongDiscovery=/takeaway|restaurant|pub|attraction|worth (?:the )?(?:trip|journey)|recommend|underrated|hidden gem|loyal following|keeps? people going back/.test(blob);
+  const strongDiscovery=/takeaway|restaurant|pub|bar|cocktail|nightlife|night out|girls[’']? night|where(?:'|’)?s best|where is best|where .* go|attraction|worth (?:the )?(?:trip|journey)|recommend|underrated|hidden gem|loyal following|keeps? people going back/.test(blob);
   const strongNews=/sold|sale|collapsed|administration|administrator|reorganisation|delayed|decision|latest|today|what happens next|taxpayers?|announced|approved|refused/.test(blob);
   // Stabilisation rule: a stale planner mode must not overpower an obviously different reader job.
   // Manual overrides still win when the question is genuinely ambiguous.
@@ -131,9 +147,9 @@ function researchStrategy(fields={},cls='B — Light Proof'){
   const highRisk=/medical|health diagnosis|legal advice|court|criminal|investment|pension|mortgage recommendation|tax advice|benefit entitlement/.test(blob)||cls==='C — Evidence Heavy';
   if(mode==='RECOMMENDATION / DISCOVERY'||mode==='LIST / ROUND-UP')return {mode,risk:'LIGHT',route:'MULTI_CANDIDATE',minimumCredible:2};
   if(mode==='DEBATE / READER VOICE')return {mode,risk:'LIGHT',route:'EDITORIAL_FRAME',minimumCredible:2};
-  if(mode==='NEWS EXPLAINER')return {mode,risk:highRisk?'HIGH':'MEDIUM',route:'NEWS_ATTRIBUTION',minimumCredible:2};
-  if(mode==='CONVERSATION ADVICE')return {mode,risk:highRisk?'HIGH':'MEDIUM',route:'AUTHORITY_ADVICE',minimumCredible:2};
-  return {mode,risk:highRisk?'HIGH':'MEDIUM',route:'GENERAL',minimumCredible:2};
+  if(mode==='NEWS EXPLAINER')return {mode,risk:highRisk?'HIGH':'MEDIUM',route:'NEWS_ATTRIBUTION',minimumCredible:1};
+  if(mode==='CONVERSATION ADVICE')return {mode,risk:highRisk?'HIGH':'MEDIUM',route:'AUTHORITY_ADVICE',minimumCredible:1};
+  return {mode,risk:highRisk?'HIGH':'MEDIUM',route:'GENERAL',minimumCredible:1};
 }
 function trustedMediaSource(src={}){
   const blob=[src.url,src.title,src.source_type].join(' ').toLowerCase();
@@ -142,15 +158,25 @@ function trustedMediaSource(src={}){
 function applyEditorialEvidencePolicy(fields,research,cls){
   if(!research)return research;
   const strategy=researchStrategy(fields,cls);
-  const sources=(Array.isArray(research.sources)?research.sources:[]).filter(x=>x&&x.url);
+  const originalSources=(Array.isArray(research.sources)?research.sources:[]).filter(x=>x&&x.url);
+  const sources=originalSources.filter(x=>{
+    if(x?.seeded_editor||/editor-confirmed/i.test(String(x?.supports||'')))return true;
+    const rel=sourceClaimRelevance(x,fields);
+    return rel.pass;
+  });
+  if(sources.length!==originalSources.length){
+    research.rejected_irrelevant_sources=originalSources.filter(x=>!sources.includes(x)).map(x=>({title:String(x?.title||''),url:cleanUrl(x?.url||'')}));
+    research.sources=sources;
+    research.research_summary=[String(research.research_summary||'').trim(),`Source relevance gate removed ${originalSources.length-sources.length} source(s) that could not be tied to the approved article question or a specific supported claim.`].filter(Boolean).join(' ');
+  }
   const official=sources.filter(x=>/official|primary/i.test(String(x.source_type||''))||/\.gov\.uk|gov\.uk|nhs\.uk|police\.uk|parliament\.uk|fca\.org\.uk|caa\.co\.uk|abta\.com/i.test(String(x.url||'')));
   const media=sources.filter(trustedMediaSource);
   const credible=[...new Map([...official,...media,...sources.filter(x=>Number(x.relevance||0)>=5)].map(x=>[cleanUrl(x.url),x])).values()];
   const required=Array.isArray(research.required_now_missing)?research.required_now_missing:[];
   const legacy=Array.isArray(research.missing_evidence)?research.missing_evidence:[];
   const trulyCore=(item)=>/identity|exact subject|wrong (?:country|geograph)|responsible body unknown|no credible|core premise|whether .* exists|existence .* not established/i.test(String(item||''));
-  const remaining=[...required,...legacy].filter(trulyCore);
-  const moved=[...required,...legacy].filter(x=>!trulyCore(x)&&!/^Research stage reported insufficient evidence\./i.test(String(x||'')));
+  const remaining=[...required,...legacy.filter(trulyCore)];
+  const moved=legacy.filter(x=>!trulyCore(x)&&!/^Research stage reported insufficient evidence\./i.test(String(x||'')));
   if((strategy.route==='MULTI_CANDIDATE'||strategy.route==='EDITORIAL_FRAME')&&credible.length>=strategy.minimumCredible){
     research.research_status='Sufficient';
     research.editorial_state='EDITORIAL';
@@ -178,7 +204,7 @@ function defaultCtaText(fields,result){
   if(/RECOMMENDATION|DISCOVERY|LIST|ROUND-UP/.test(mode))return 'Nominate your favourite';
   if(/DEBATE|CONTROVERSY/.test(mode))return 'Have your say';
   if(/NEWS|BREAKING/.test(mode)||/CHALLENGE|UNFILTERED/.test(stance))return 'Tell us what to investigate';
-  if(/CONVERSATION ADVICE|PRACTICAL SERVICE|COMPARISON|VALUE/.test(mode))return 'Save this guide';
+  if(/CONVERSATION ADVICE|PRACTICAL SERVICE|COMPARISON|VALUE/.test(mode))return 'Save this article';
   return 'Have your say';
 }
 function stabiliseWriterPackage(fields,result){
@@ -200,6 +226,14 @@ function writerPublishabilityGate(fields,result,research,contentType='master'){
   if(/\b(?:and|or|but|because|with|from|the|a|an|to|of|for|in|on|at|by|could|would|should|can|will|what|which|who|when|where)\s*$/i.test(body))reasons.push('Article body appears to end mid-sentence.');
   if(/FIX REQUIRED BEFORE PUBLICATION|before this article can go live|the editorial team (?:also )?needs|we are holding publication|holding publication until|needs? (?:local )?reader examples before deciding|research (?:is|was) insufficient|records still need checking before readers/i.test(body+' '+String(result?.article_subhead||'')))reasons.push('Reader-facing copy contains internal research/production language.');
   if(/like-for-like evidence|unsafe to treat as fact|latest available evidence|established in the evidence|the fair test is|for now, the honest answer|in plain English|our verdict|our view:|strong option|promising choice|worth considering|on balance/i.test(body+' '+String(result?.article_subhead||'')))reasons.push('Trail Blaze voice gate: research-room or defensive evidence language remains in reader-facing copy.');
+  const readerFacing=[result?.article_title,result?.article_subhead,body,result?.summary_content,result?.newsletter_teaser,result?.social_facebook,result?.social_linkedin,result?.social_x].filter(Boolean).join(' ');
+  if(/\b(research pack|supplied evidence|source pack|the brief|material currently available|our research process)\b/i.test(readerFacing)||/\bresearch shows\b/i.test(readerFacing))reasons.push('Reader-facing package contains backstage research language.');
+  if(/\b(this|our) guide\b/i.test(readerFacing) && !/\b(guide|checklist|step-by-step|resource)\b/i.test(String(result?.article_title||'')))reasons.push('Article calls itself a guide even though the approved piece is a normal article.');
+  const quality=editorialQualityAssessment(result,'article');
+  if(!quality.pass)reasons.push(...quality.reasons.map(x=>`Worth-reading gate: ${x}`));
+  const geoChecks=Array.isArray(research?.entity_location_checks)?research.entity_location_checks:[];
+  const outsideEntities=geoChecks.filter(x=>x&&x.inside_publication_geography===false&&String(x.name||'').trim()&&new RegExp(`\\b${String(x.name||'').replace(/[.*+?^${}()|[\]\\]/g,'\\$&')}\\b`,'i').test(readerFacing));
+  if(outsideEntities.length)reasons.push(`Location integrity failed: outside-area named entit${outsideEntities.length===1?'y':'ies'} used as local proof (${outsideEntities.map(x=>x.name).slice(0,3).join(', ')}).`);
   if(/RECOMMENDATION \/ DISCOVERY|LIST \/ ROUND-UP/.test(mode)){
     const title=String(value(fields,'Section Title')||'');
     const question=String(value(fields,'Core Reader Question')||'');
@@ -213,15 +247,33 @@ function writerPublishabilityGate(fields,result,research,contentType='master'){
   const ctx=publicationContext(fields);
   const local=localProofAssessment(fields,body);
   if(!local.pass)reasons.push(`Finished copy has no credible local root for ${ctx.area} or an approved named local place/venue.`);
+  const articleDescription=String(result?.article_description||'').trim();
+  const shortDescription=String(result?.short_content_description||'').trim();
   const summary=String(result?.summary_content||'').trim();
   const seoTitle=String(result?.seo_title||'').trim();
   const seoDescription=String(result?.seo_description||'').trim();
   const newsletterTeaser=String(result?.newsletter_teaser||'').trim();
   const cta=String(result?.cta_text||'').trim();
+  const imageBrief=String(result?.featured_image_brief||'').trim();
+  const keywords=String(result?.keywords||'').trim();
+  const slug=String(result?.url_path||'').trim();
+  const facebook=String(result?.social_facebook||'').trim();
+  const linkedin=String(result?.social_linkedin||'').trim();
+  const partnerAngle=String(result?.partner_expert_angle||'').trim();
+  const readerLinks=Array.isArray(result?.reader_links)?result.reader_links:[];
+  if(articleDescription.length<180)reasons.push('Article description is missing or too thin to sell the article.');
+  if(shortDescription.length<45)reasons.push('Short content description is missing or too thin.');
   if(summary.length<120)reasons.push('Letterman article summary is missing or too thin.');
   if(seoTitle.length<25||seoTitle.length>75)reasons.push('SEO title is missing or outside a useful search-title range.');
   if(seoDescription.length<90||seoDescription.length>180)reasons.push('SEO description is missing or outside a useful search-description range.');
   if(newsletterTeaser.length<90)reasons.push('Newsletter teaser is missing or too thin to sell the click.');
+  if(imageBrief.length<60)reasons.push('Featured image brief is missing or too thin.');
+  if(!keywords)reasons.push('Keywords are missing.');
+  if(!slug)reasons.push('URL slug is missing.');
+  if(facebook.length<60)reasons.push('Facebook social copy is missing or too thin.');
+  if(linkedin.length<60)reasons.push('LinkedIn social copy is missing or too thin.');
+  if(partnerAngle.length<60)reasons.push('Internal partner/expert angle is missing or too thin.');
+  if(readerLinks.some(x=>!x||!/^https?:\/\//i.test(String(x.url||''))||/[?&](?:utm_[^=]*|utm=)|chatgpt\.com/i.test(String(x.url||''))))reasons.push('Reader links must be clean direct URLs with no tracking or ChatGPT references.');
   if(!cta)reasons.push('CTA text is missing.');
   return {pass:reasons.length===0,reasons};
 }
@@ -260,7 +312,7 @@ function checkpointCompatible(saved,fields,cls,currentKey,recordId=''){
   // records that pre-date section_record_id. Similar titles/questions are not enough:
   // two nearby venues or planning stories can look semantically alike while being
   // completely different real-world entities.
-  if(saved.section_record_id && recordId)return saved.section_record_id===recordId;
+  if(saved.section_record_id && recordId)return saved.section_record_id===recordId && saved.brief_key===currentKey;
   return saved.brief_key===currentKey;
 }
 
@@ -330,7 +382,6 @@ function lockedResearchFromNotes(notes){
   }
   return null;
 }
-const CURRENT_RESEARCH_PROMPT_VERSION='PRODUCTION-YIELD-v4';
 function researchCheckpointBlock(key,research,model,sectionRecordId=''){
   return `MASTER ARTICLE RESEARCH CHECKPOINT v2\n${JSON.stringify({brief_key:key,section_record_id:String(sectionRecordId||''),research_prompt_version:CURRENT_RESEARCH_PROMPT_VERSION,saved_at:new Date().toISOString(),model:model||'',research},null,2)}\nEND MASTER ARTICLE RESEARCH CHECKPOINT`;
 }
@@ -343,6 +394,7 @@ function researchKey(research){
     status:String(research?.research_status||''),
     summary:String(research?.research_summary||''),
     resolved_subject:resolved,
+    entity_location_checks:Array.isArray(research?.entity_location_checks)?research.entity_location_checks:[],
     sources,
     required_now_missing:Array.isArray(research?.required_now_missing)?research.required_now_missing:[],
     future_tests:Array.isArray(research?.future_tests)?research.future_tests:[],
@@ -350,6 +402,21 @@ function researchKey(research){
     missing_evidence:Array.isArray(research?.missing_evidence)?research.missing_evidence:[]
   });
 }
+function centrallyApprovedResearch(research){
+  if(!research||typeof research!=='object')return false;
+  const validation=research.contract_validation;
+  const sources=Array.isArray(research.sources)?research.sources:[];
+  const required=Array.isArray(research.required_now_missing)?research.required_now_missing.filter(Boolean):[];
+  return !!(validation&&validation.sufficient===true&&String(research.research_status||'')==='Sufficient'&&sources.length>0&&required.length===0);
+}
+
+function lockedResearchDecision(research){
+  const declared=String(research?.editorial_state||'').toUpperCase();
+  if(declared==='EDITORIAL')return {code:'EDITORIAL',humanReview:false,reason:'Central Article Contract validator approved this research pack for editorial treatment.'};
+  if(declared==='ATTRIBUTED')return {code:'ATTRIBUTED_REPORT',humanReview:false,reason:'Central Article Contract validator approved this research pack for attributed treatment.'};
+  return {code:'VERIFIED_NOW',humanReview:false,reason:'Central Article Contract validator approved this locked research pack.'};
+}
+
 function writerCheckpointBlock(key,researchKeyValue,raw,model){
   return `MASTER ARTICLE WRITER CHECKPOINT v3\n${JSON.stringify({brief_key:key,research_key:String(researchKeyValue||''),saved_at:new Date().toISOString(),model:model||'',raw_output:String(raw||'')},null,2)}\nEND MASTER ARTICLE WRITER CHECKPOINT`;
 }
@@ -413,12 +480,30 @@ function evidenceFingerprint(x){
   const title=tokens(x.title||'').slice(0,12).sort().join(' ');
   return canonical+' | '+title;
 }
+function effectiveCurrentSignal(fields={}){
+  const notes=String(value(fields,'Notes')||'');
+  // A manual CREATE NEW edit means the current title/question is controlling.
+  // Legacy planner provenance must not seed or score research for the new concept.
+  if(/Manual plan edit rule:/i.test(notes))return '';
+  return (notes.match(/Current signal:\s*([^\n]+)/i)||[])[1]||'';
+}
+function currentSignalSemanticallyMatchesArticle(signalTitle='',fields={}){
+  const article=tokens([value(fields,'Section Title'),value(fields,'Core Reader Question')].join(' '));
+  const signal=tokens(signalTitle);
+  if(!article.length||!signal.length)return false;
+  const area=String(publicationArea(fields)||'').toLowerCase();
+  const ignore=new Set([area,'peterborough','cambridgeshire','cambridge','norfolk','spotlight','bank','holiday']);
+  const A=article.filter(w=>!ignore.has(w));
+  const B=new Set(signal.filter(w=>!ignore.has(w)));
+  const shared=A.filter(w=>B.has(w));
+  return shared.length>=2 && shared.length/Math.max(2,Math.min(A.length,B.size||1))>=0.22;
+}
 function relevanceScore(x,fields){
   const title=String(value(fields,'Section Title')||'');
   const q=String(value(fields,'Core Reader Question')||'');
   const proof=String(value(fields,'Local Proof Needed')||'');
   const notes=String(value(fields,'Notes')||'');
-  const current=(notes.match(/Current signal:\s*([^\n]+)/i)||[])[1]||'';
+  const current=effectiveCurrentSignal(fields);
   const need=tokens([title,q,proof,current].join(' '));
   const hay=new Set(tokens([x.title,x.description,x.source,x.url].join(' ')));
   let score=0;
@@ -502,12 +587,13 @@ async function editorAuthoritativeSource(fields){
 }
 function currentDiscoverySource(fields){
   const notes=String(value(fields,'Notes')||'');
-  const line=(notes.match(/Current signal:\s*([^\n]+)/i)||[])[1]||'';
-  const provenance=(notes.match(/Plan provenance:\s*([^\n]+)/i)||[])[1]||'';
+  const line=effectiveCurrentSignal(fields);
+  const provenance=/Manual plan edit rule:/i.test(notes)?'':((notes.match(/Plan provenance:\s*([^\n]+)/i)||[])[1]||'');
   const url=(provenance.match(/https?:\/\/\S+/i)||line.match(/https?:\/\/\S+/i)||[])[0]||'';
   if(!line||!url)return null;
   const parts=line.split('|').map(x=>x.trim());
   const headline=String(parts[0]||'').replace(/^Lead\s+\d+:\s*/i,'').trim();
+  if(!currentSignalSemanticallyMatchesArticle(headline,fields))return null;
   const publisher=String(parts[1]||'').trim();
   return {
     title:[headline,publisher].filter(Boolean).join(' — '),
@@ -522,7 +608,7 @@ function precisionAnchors(fields){
   const q=String(value(fields,'Core Reader Question')||'');
   const proof=String(value(fields,'Local Proof Needed')||'');
   const notes=String(value(fields,'Notes')||'');
-  const current=(notes.match(/Current signal:\s*([^\n]+)/i)||[])[1]||'';
+  const current=effectiveCurrentSignal(fields);
   const all=[title,q,proof,current].join(' ');
   const ctx=publicationContext(fields);
   const entities=[...new Set([...(all.match(/\bA\d{1,3}\b|\bNorfolk\b|\bPeterborough\b|\bCambridgeshire\b|\bCambridge\b|\bSuffolk\b|\bSEND\b|\bNHS\b|\bGigabit\b|\bKing'?s Lynn\b|\bGreat Yarmouth\b|\bNorwich\b|\bCromer\b|\bHunstanton\b/gi)||[]).map(x=>x.toLowerCase()),ctx.area.toLowerCase()].filter(Boolean))];
@@ -547,6 +633,17 @@ function precisionPass(x,fields){
   // Otherwise require locality/entity plus topic identity, or two independent topic groups.
   if(entityHits>=1&&topicHits>=1)return true;
   if(topicHits>=2)return true;
+  // Generic topic fallback for stories outside the old hard-coded topic groups.
+  // Require multiple CURRENT article terms so dictionary/grammar/general pages cannot pass.
+  const articleTokens=tokens([value(fields,'Section Title'),value(fields,'Core Reader Question'),value(fields,'Local Proof Needed')].join(' '));
+  const sourceTokens=new Set(tokens([x.title,x.description,x.supports,x.source,x.url].join(' ')));
+  const area=String(publicationArea(fields)||'').toLowerCase();
+  const ignored=new Set([area,'peterborough','cambridgeshire','cambridge','norfolk','spotlight','bank','holiday','people','really','actually','next','local']);
+  const shared=articleTokens.filter(w=>!ignored.has(w)&&sourceTokens.has(w));
+  const authority=sourceTypeFor(x.url,x.source);
+  if(entityHits>=1&&shared.length>=2)return true;
+  if(['official','local'].includes(authority)&&shared.length>=3)return true;
+  if(shared.length>=4)return true;
   return false;
 }
 function articleSearchTerms(fields){
@@ -554,32 +651,27 @@ function articleSearchTerms(fields){
   const q=String(value(fields,'Core Reader Question')||'').trim();
   const proof=String(value(fields,'Local Proof Needed')||'').trim();
   const evidence=String(value(fields,'Evidence Required')||'').trim();
-  const notes=String(value(fields,'Notes')||'');
-  const current=(notes.match(/Current signal:\s*([^\n]+)/i)||[])[1]||'';
+  const current=effectiveCurrentSignal(fields);
   const compact=s=>String(s||'').replace(/[—–:?!(),"']/g,' ').replace(/\s+/g,' ').trim();
   const ctx=publicationContext(fields), area=ctx.area;
-  const key=[title,q].join(' ').match(/\b[A-Z]\d{1,3}\b|\bNorfolk\b|\bPeterborough\b|\bCambridgeshire\b|\bCambridge\b|\bSEND\b|\bGigabit\b|\bpothole\w*\b|\bhousing\b|\btravel hub\b|\bobesity\b|\blibrar\w*\b|\bspeeding\b|\bsurvey\b/gi)||[];
-  const base=[...new Set(key.map(x=>x.toLowerCase()))].join(' ');
-  const editorUrl=editorAuthoritativeSourceUrl(fields);
-  const queries=[compact(title),compact(`${base} ${q}`).slice(0,180),compact(current).slice(0,180)];
-  if(ctx.councilDomain)queries.push(compact(`site:${ctx.councilDomain} ${base} ${title}`).slice(0,180));
-  queries.push(compact(`site:gov.uk ${base} ${title}`).slice(0,180));
-  if(editorUrl){try{const h=new URL(editorUrl).hostname.replace(/^www\./,'');queries.unshift(compact(`site:${h} ${title}`));}catch{}}
-  if(/nhs|obesity|health|send/i.test(title+' '+q+' '+evidence))queries.push(compact(`site:nhs.uk ${area} ${title}`).slice(0,180));
-  if(/police|speed/i.test(title+' '+q)&&ctx.policeDomain)queries.push(compact(`site:${ctx.policeDomain} ${area} ${title}`).slice(0,180));
-  if(/planning|housing|a\d+|self-build/i.test(title+' '+q+' '+proof))queries.push(compact(`${area} planning ${title}`).slice(0,180));
-  if(/pothole|road repair|highway repair/i.test(title+' '+q+' '+proof+' '+current)){
-    queries.unshift(compact(`"${current.replace(/\|.*$/,'').replace(/^Lead\s+\d+:\s*/i,'').trim()}"`).slice(0,180));
-    if(ctx.councilDomain)queries.push(compact(`site:${ctx.councilDomain} ${area} pothole repair trial techniques`).slice(0,180));
-    queries.push('site:gov.uk pothole repair reporting repeat repairs council 2026');
-  }
-  return [...new Set(queries.filter(Boolean))].slice(0,9);
+  const key=tokens(`${title} ${q}`).filter(w=>!['peterborough','cambridgeshire','cambridge','norfolk','spotlight'].includes(w)).slice(0,8).join(' ');
+  const queries=[];
+  const add=x=>{x=compact(x).slice(0,180);if(x&&!queries.includes(x))queries.push(x)};
+  add(title);
+  if(key)add(`${area} ${key}`);
+  if(ctx.councilDomain&&key)add(`site:${ctx.councilDomain} ${key}`);
+  add(`site:gov.uk ${key||title}`);
+  if(/nhs|obesity|health|send/i.test(title+' '+q+' '+evidence))add(`site:nhs.uk ${area} ${key||title}`);
+  if(/police|speed/i.test(title+' '+q)&&ctx.policeDomain)add(`site:${ctx.policeDomain} ${area} ${key||title}`);
+  if(/planning|housing|a\d+|self-build/i.test(title+' '+q+' '+proof))add(`${area} planning ${key||title}`);
+  if(current)add(current);
+  return queries.slice(0,9);
 }
 function isHardCurrentDecisionBrief(fields){
   const title=String(value(fields,'Section Title')||'');
   const question=String(value(fields,'Core Reader Question')||'');
-  const notes=String(value(fields,'Notes')||'');
-  const blob=`${title} ${question} ${notes}`.toLowerCase();
+  const evidence=String(value(fields,'Evidence Required')||'');
+  const blob=`${title} ${question} ${evidence}`.toLowerCase();
   return /\b(plans? (?:approved|refused)|planning (?:approval|approved|decision|permission)|development (?:approved|refused)|application (?:approved|refused)|council (?:approved|refused)|gets? (?:planning )?permission|permission granted)\b/.test(blob);
 }
 function hasDirectCurrentDecisionAuthority(sources=[]){
@@ -602,7 +694,7 @@ function currentDecisionEntityLock(fields,resolved,sources=[]){
   const official=sources.filter(x=>/official|primary/i.test(String(x?.source_type||''))||/\.gov\.uk|gov\.uk|planning|moderngov|council/i.test(String(x?.url||'')));
   const officialYears=official.flatMap(evidenceYears);
   const freshest=Math.max(0,...subjectYears,...officialYears);
-  // A current approval story must not silently switch to an older lookalike planning case.
+  // A current approval story must not switch to an older lookalike planning case.
   // Current-year or previous-year decision/application evidence is acceptable; older-only evidence is not.
   if(freshest && freshest < nowYear-1){
     return {pass:false,reason:`Current-news entity lock: the resolved planning evidence appears historical (latest identifiable year ${freshest}) rather than a current ${nowYear} decision. Do not substitute an older lookalike application; re-resolve the exact current scheme.`};
@@ -795,7 +887,7 @@ TASK
 5. This publication is ${ctx.name}. The required geography is ${ctx.location}. Reject same-name places outside the UK publication area.
 3. For roads/potholes, identify the accountable highway authority and find the most direct official council, committee, contract, scheme or GOV.UK source.
 4. Use the best evidence proportionate to the article. Primary/official sources are preferred where available, but credible established media, specialist sources, venue/business sources and named public statements may be sufficient for ordinary local journalism. Do not block a publishable story merely because every material fact is not repeated in a council PDF. Keep an internal source trail; attribution in finished copy is required only when the identity of the speaker/source is relevant or a material claim remains uncertain.
-5. Return 2-6 distinct useful sources. Map each source to a specific claim. For recommendation/list/discovery work, deliberately find multiple credible candidates and current details; review sentiment may be summarised only when supported across more than one traceable review/source. Never fabricate anonymous consensus.
+5. Use SOURCE SUFFICIENCY, not source quantity. One strong source may be enough for a straightforward factual article when it directly establishes the core facts. Add sources only when they contribute a different fact, local detail, current figure, comparison, opposing position or review evidence. For recommendation/list/discovery work, deliberately find multiple credible named candidates and current details; review sentiment may be summarised only when supported by traceable reviews. Never fabricate anonymous consensus. Keep source names and URLs internal unless attribution is genuinely necessary to the reader-facing truth of a disputed, attributed or still-moving claim.
 6. Separate missing evidence by timing:
    - REQUIRED_NOW blocks publication today.
    - FUTURE_TEST is an outcome not yet knowable and must be framed as a question, not a blocker.
@@ -804,20 +896,23 @@ TASK
 8. If the exact subject cannot be verified, return Insufficient and say what identity or official confirmation is missing.
 9. CURRENT PLANNING / APPROVAL STORIES: resolve the applicant/business/person, exact site/address or settlement, planning authority and application/decision reference where possible. Search the relevant UK council planning/decision material. Do not return Sufficient for an approval explainer from a single newspaper/RSS headline alone. Require direct official/primary confirmation of the decision or, if that is genuinely unavailable, at least two independent article-specific local sources plus a clearly resolved subject and authority. CURRENT-NEWS ENTITY LOCK: do not substitute an older planning case merely because it shares the same category (for example another dog groomer, gym or housing scheme). A current lead must resolve to current-year or recent decision evidence that matches the place, proposal and authority; if only an older lookalike case can be found, return Insufficient and say the current entity still needs resolving.
 10. Geography is hard-gated to ${ctx.location}. Remove results from same-name places outside the UK. For Norfolk specifically, reject Norfolk, Virginia and US property/university/company results.
+10A. NAMED-ENTITY LOCATION CHECK: for every business, venue, attraction, organisation or named local service you expect the writer could use as a local example, verify its actual location from a direct/credible source. Add one entity_location_checks row per named entity. Do not mark an entity local merely because a search result mentions the publication area. If its location is outside ${ctx.location}, set inside_publication_geography false and keep it out of the usable local examples unless the article explicitly needs an outside-area comparison.
 
 11. PRODUCTION-YIELD CHECK: do not return Sufficient just because you found related material. The pack must satisfy the approved Local Proof Needed and Evidence Required strongly enough for the writer to deliver the promised article without turning it into a generic guide. Generic homepages/category pages are discovery leads, not article-specific proof. For named-list promises, verify the named examples and practical details directly.
 
 Return ONLY valid JSON:
-{"research_status":"Sufficient or Insufficient","editorial_state":"VERIFIED|ATTRIBUTED|EDITORIAL|BLOCKED","resolved_subject":{"name":"","location":"","responsible_body":"","reference":"","confidence":"high/medium/low"},"research_summary":"","sources":[{"title":"","url":"","supports":"","source_type":"official/primary/local/discovery/other","reader_facing":true}],"required_now_missing":[],"future_tests":[],"optional_missing":[],"missing_evidence":[]}`;
+{"research_status":"Sufficient or Insufficient","editorial_state":"VERIFIED|ATTRIBUTED|EDITORIAL|BLOCKED","resolved_subject":{"name":"","location":"","responsible_body":"","reference":"","confidence":"high/medium/low"},"entity_location_checks":[{"name":"","claimed_locality":"","verified_location":"","inside_publication_geography":true,"source_url":""}],"research_summary":"","sources":[{"title":"","url":"","supports":"","source_type":"official/primary/local/discovery/other","reader_facing":true}],"required_now_missing":[],"future_tests":[],"optional_missing":[],"missing_evidence":[]}`;
 }
 async function recoverEvidencePack(fields,cls,firstPass,model){
-  const response=await createResponse({
+  const jsonResult=await createJsonResponse({
     input:recoveryResearchPrompt(fields,cls,firstPass),
     useWeb:true,
-    model:String(model||process.env.OPENAI_RESEARCH_MODEL||process.env.OPENAI_PRODUCTION_MODEL||'gpt-5.6-luna').trim(),
-    timeoutMs:RECOVERY_BUDGET_MS
+    model:resolveConfiguredModel(model),
+    timeoutMs:RECOVERY_BUDGET_MS,
+    repairTimeoutMs:22000
   });
-  const recovered=parseJsonText(outputText(response));
+  const response=jsonResult.response;
+  const recovered=jsonResult.data;
   const recoveredSources=(Array.isArray(recovered.sources)?recovered.sources:[]).map(x=>({
     title:String(x.title||'').trim(),
     url:cleanUrl(x.url),
@@ -831,6 +926,7 @@ async function recoverEvidencePack(fields,cls,firstPass,model){
   const optionalMissing=Array.isArray(recovered.optional_missing)?recovered.optional_missing.map(x=>String(x||'').trim()).filter(Boolean):[];
   const legacyMissing=Array.isArray(recovered.missing_evidence)?recovered.missing_evidence.map(x=>String(x||'').trim()).filter(Boolean):[];
   const resolved=(recovered.resolved_subject&&typeof recovered.resolved_subject==='object')?recovered.resolved_subject:{};
+  const entityLocationChecks=Array.isArray(recovered.entity_location_checks)?recovered.entity_location_checks.map(x=>({name:String(x?.name||'').trim(),claimed_locality:String(x?.claimed_locality||'').trim(),verified_location:String(x?.verified_location||'').trim(),inside_publication_geography:x?.inside_publication_geography===true,source_url:cleanUrl(x?.source_url||'')})).filter(x=>x.name):[];
   const hasResolvedSubject=Boolean(String(resolved.name||'').trim());
   const hasEvidence=merged.length>0;
   // Editorial timing rule: future outcomes and optional detail do not make today's research insufficient.
@@ -857,6 +953,7 @@ async function recoverEvidencePack(fields,cls,firstPass,model){
     optional_missing:optionalMissing,
     missing_evidence:requiredNow.length?requiredNow:legacyMissing.filter(x=>!futureTests.includes(x)&&!optionalMissing.includes(x)),
     resolved_subject:resolved,
+    entity_location_checks:entityLocationChecks,
     recovery_used:true,
     recovery_model:response._model_used||model||'',
     editorial_state:String(recovered.editorial_state||'').toUpperCase()
@@ -917,7 +1014,7 @@ function relaxOpenQuestionEvidenceDemands(fields,research){
 
   const required=Array.isArray(research.required_now_missing)?research.required_now_missing:[];
   const legacy=Array.isArray(research.missing_evidence)?research.missing_evidence:[];
-  const moved=[...required,...legacy].filter(nonBlocking);
+  const moved=legacy.filter(nonBlocking);
   const movedSet=new Set(moved);
   research.required_now_missing=required.filter(x=>!movedSet.has(x));
   research.missing_evidence=legacy.filter(x=>!movedSet.has(x) && !/^Research stage reported insufficient evidence\./i.test(String(x||'')));
@@ -956,7 +1053,7 @@ function relaxNonCoreEvidenceDemands(fields,research){
 
   const required=Array.isArray(research.required_now_missing)?research.required_now_missing:[];
   const legacy=Array.isArray(research.missing_evidence)?research.missing_evidence:[];
-  const moved=[...required,...legacy].filter(canBeOptional);
+  const moved=legacy.filter(canBeOptional);
   if(!moved.length) return research;
   const movedSet=new Set(moved);
   research.required_now_missing=required.filter(x=>!movedSet.has(x));
@@ -1202,9 +1299,24 @@ STYLE, AUDIENCE AND SAFETY
 - Apply three reader tests: PUB TEST (would a normal person say it this way?), FACEBOOK TEST (would someone who clicked keep reading?), SO WHAT TEST (does the reader quickly understand why it affects them?).
 - NEVER use these recurring AI/filler words or phrases in reader-facing copy: useful, practical, meaningful, straightforward, key question, important distinction, crucial, navigate, 'The question is…' and 'That matters because…'. Avoid 'whether' and 'matters' unless the sentence genuinely cannot be written more naturally. Replace them with specific everyday wording.
 - LOCALISATION GATE: the finished article must not be publishable in another location simply by swapping the place name. When the subject supports it, use several verified named towns, roads, venues, businesses, current prices, figures, official decisions or other local examples. Local proof should do real editorial work, not decorate generic copy.
+- LOCAL NAME DISCIPLINE: do not keep repeating the publication area just to make generic copy sound local. Use the place name where it adds real evidence, orientation or reader relevance; elsewhere let the local proof carry the localisation.
+- WORKED EXAMPLE RULE: when a finance, property, household-cost or other explainer would become clearer with numbers, include at least one concrete worked example using realistic round-number figures. Clearly label it illustrative unless the exact figures/place are sourced. A named neighbourhood or local place may be used illustratively only when the wording makes that clear.
+- TRANSIENT FIGURE RULE: rates, prices and other fast-changing figures must have an exact source/date context in the copy or be omitted. Never use vague snapshot wording such as “at one point”.
 - Genuine local voices or partner-supplied comments may be used when supplied and attributed. NEVER invent reader comments, quotes, consensus or local opinion. If genuine local voices are unavailable, the article may ask readers for them for a follow-up.
 - Never invent recommendations, prices, dates, businesses or factual claims.
-- Use named local proof only where supported by the supplied research pack.
+- SPOTLIGHT VOICE: facts underneath, personality on top. Write like a confident, lively local publication, not a committee, research report or council leaflet. Humour and editorial judgement are welcome where natural. Opinion is allowed when clearly framed as opinion; never present opinion as verified fact.
+- INTERNAL LANGUAGE BAN: reader-facing fields must never mention “research pack”, “research shows” as a vague crutch, “supplied evidence”, “the brief”, “material currently available”, “source pack”, “our research process” or other backstage production language. Attribute the underlying source where needed, or simply state the supported fact.
+- LOCALITY WITHOUT NAME-STUFFING: readers already know which publication they opened. Do not keep inserting the county/city/publication name into headlines, subheads and paragraphs. Locality must come from real places, people, prices, routes, rules, venues and context.
+- LOCATION INTEGRITY: never call a business, venue, attraction or organisation local unless the supplied evidence actually places it inside the publication geography. Use research.entity_location_checks when present. If a named entity is marked outside the publication geography or its location is unclear, omit it unless the article explicitly explains why an outside-area comparison is relevant. Never infer locality from a search-result association.
+- ARTICLE NOT GUIDE: call the piece an “article” by default. Use “guide” only when the content genuinely functions as a substantial guide/checklist/resource rather than a normal single article.
+- FIRST-DRAFT QUALITY: the normal path is publishable first-time copy, not a safe draft that expects the operator to rewrite it. Get to the answer quickly, cut repeated caveats and avoid over-explaining.
+- HUMAN SITUATION FIRST: when the subject affects ordinary life, open with the recognisable situation, worry, irritation, decision or curiosity that made the reader click. Do not start by summarising the research or institution.
+- READER PAYOFF: within the first 120 words, make clear what the reader will know, avoid, save, decide or understand by continuing.
+- HIERARCHY NOT DUMPING: do not march through every research point. Rank the strongest 3-5 ideas, lead with them, and use secondary evidence only where it earns space.
+- COMPONENT/ARTICLE MEMORY TEST: include at least one line, observation, example or useful distinction a reader could naturally repeat to somebody else. Do not manufacture a joke; use humour only when it sounds like normal conversation.
+- NO FAKE-CLEVER COPY: avoid strained metaphors or phrases written to sound witty (for example 'wardrobe peace treaty' or 'the admin is waiting'). Prefer the sentence a real person would actually say.
+- REPETITION GUARD: avoid overusing safe words including sensible, useful, practical, whether, important, straightforward and matters. Vary sentence shape and vocabulary across the issue.
+- Use named local proof only where supported by the supplied research pack and, for businesses/venues/attractions/organisations, by a verified location check where available.
 - Distinguish fact, opinion and reader questions.
 - EDITORIAL SOURCE RULE: Spotlight is the publisher, not a news-curation feed. Do not normally write "EDP24 reports", "the BBC says", "according to [newspaper]" or otherwise foreground discovery/news-media sources in reader-facing copy. Use those sources internally to discover/corroborate the story. Prefer attribution to the underlying official body, document, dataset, organisation or direct published statement when attribution is useful.
 - It is fine to say "the council says...", "council papers show...", "NHS guidance says..." or equivalent primary-source attribution where that adds authority.
@@ -1244,7 +1356,7 @@ STYLE, AUDIENCE AND SAFETY
 EDITORIAL BRAIN — PLAN THE HUMAN STORY BEFORE WRITING
 - Facts are the foundation, not the finished article. Use the verified facts to create truthful curiosity, relevance, opinion and discussion.
 - The reader should feel invited into the story, not lectured, processed or handed a pile of facts.
-- Before drafting, silently decide: WHO CARES, WHY NOW, HUMAN EMOTION, MAIN TENSION, LOCAL RELEVANCE, PRACTICAL PAYOFF, SHARE REASON and CONVERSATION STARTER.
+- Before drafting, decide: WHO CARES, WHY NOW, HUMAN EMOTION, MAIN TENSION, LOCAL RELEVANCE, PRACTICAL PAYOFF, SHARE REASON and CONVERSATION STARTER.
 - Start from the human moment, frustration, hope, surprise, decision or everyday consequence — not from the category, institution or press-release wording.
 - Make the opening create an honest "I want to know more" response within the first 2-3 short paragraphs.
 - Apply the FRIEND TEST: is there a clear reason a reader would send this to a friend, partner, neighbour or colleague? Make that reason visible in the copy without saying "share this".
@@ -1288,18 +1400,26 @@ ${sourcePack}
 
 LETTERMAN PACKAGE WRITING RULES
 - ARTICLE SUMMARY: sell the value of the article in natural Spotlight language. It is not an academic abstract. State the local hook, why it affects the reader and what the article resolves or helps them decide.
+- ARTICLE DESCRIPTION: 70-120 words. Make it inviting, specific and energetic enough to earn the click. Preview the strongest detail, benefit, surprise or decision in the article; do not merely restate the headline.
+- SHORT CONTENT DESCRIPTION: one or two natural sentences for cards/lists. Say what the reader gets without sounding like metadata.
+- PLAIN-ENGLISH RULE: assume the reader does not know specialist terms. Explain jargon, acronyms, legal/financial/property/medical/technical terms immediately at first use in ordinary spoken English. If a normal reader could ask \"what does that mean?\", the explanation is not finished.
+- HUMAN VOICE RULE: write as a knowledgeable person would explain it over coffee or in the pub. No stock AI phrasing, fake-clever metaphors or editorial-board language. Never use \"quietly\", \"doing all the work\", \"doing the heavy lifting\", \"the bit to remember\", \"the line worth remembering\", or similar formulaic lines.
+- PARTNER / EXPERT ANGLE: provide one internal-only, credible commercial route for the article. It must explain how a real partner could add reader value without turning the article into an advert. Never invent a partner, quote, endorsement or response promise.
+- READER LINKS: include clean direct URLs that a reader may genuinely need (booking, support, official details, expert/business destination). No UTM parameters, ChatGPT references or tracking additions. If none are appropriate, return an empty array.
 - NEWSLETTER TEASER: write for the inbox. It should create curiosity and a reason to click without repeating the headline or giving away the whole article.
 - SEO TITLE: prioritise the real search phrase and location, normally around 50-60 characters where natural. Do not stuff keywords or merely duplicate the editorial headline.
 - SEO DESCRIPTION: normally around 140-160 characters where natural; make the topic, locality and reader payoff clear. It should read naturally, not as a tag list.
 - URL PATH: short, descriptive and lowercase; remove filler words where possible while preserving the search subject.
 - KEYWORDS: use a small natural set tied to the actual story, named place/entity and reader intent. No generic keyword dumping.
-- CTA: cta_text MUST NEVER be blank. Choose one clear next action that matches the article job. Discovery/list -> nomination/recommendation. Debate -> have your say. Investigation/news challenge -> tell us what to investigate/follow next. Guide/advice -> save/use the guide. Do not invent a destination or pretend a button does something the system has not been given.
+- CTA: cta_text MUST NEVER be blank. Choose one clear next action that matches the article job. Discovery/list -> nomination/recommendation. Debate -> have your say. Investigation/news challenge -> tell us what to investigate/follow next. Advice/article -> save/use the article. Use “guide” only for a genuine substantial guide/resource. Do not invent a destination or pretend a button does something the system has not been given.
 - SOCIAL: Facebook should deliver native value and invite a specific response; LinkedIn should not describe itself as "plain-English" or narrate the editorial method; X should be concise and specific.
 
 Return ONLY valid JSON in this exact shape:
 {
  "article_title":"",
  "article_subhead":"",
+ "article_description":"70-120 word enticing reader-facing description",
+ "short_content_description":"one or two sentence short description",
  "article_body":"full article body without duplicated title or markdown citations",
  "editorial_stance":"PRACTICAL|NEUTRAL|CHALLENGE|CONTRARIAN|DEBATE|UNFILTERED",
  "editorial_strategy":{
@@ -1338,6 +1458,8 @@ Return ONLY valid JSON in this exact shape:
  "social_facebook":"standalone Facebook caption ending with a natural discussion prompt",
  "social_linkedin":"professional but local LinkedIn caption",
  "social_x":"concise X caption",
+ "partner_expert_angle":"internal-only credible partner/expert contribution and revenue route",
+ "reader_links":[{"label":"reader-facing link label","url":"clean raw URL"}],
  "evidence_summary":"what was verified and any important limits",
  "sources":[{"title":"","url":"clean raw URL","supports":"claim supported"}],
  "editorial_readiness":{
@@ -1357,7 +1479,8 @@ QUALITY SCORING
 
 QA DECISION
 - Pass: the core reader question is answered with adequate support, and unsupported peripheral details have been omitted.
-- Fix Required: a material claim used in the article is unsupported, or evidence essential to the core answer is missing.
+- RESEARCH AUTHORITY LOCK: the supplied Research Pack has already been approved by the central Article Contract validator. Do not reclassify research sufficiency, invent new required evidence, or send the article back to research. If a particular sentence would need evidence not in the pack, omit or qualify that sentence and continue answering the approved reader question from the locked evidence.
+- Fix Required: use this only for a WRITER/PACKAGE problem that cannot be repaired from the locked Research Pack (for example contradictory copy, an unsupported claim you cannot safely omit, or broken output). It must never mean “research is insufficient” when the supplied Research Pack is centrally approved.
 - Do not fail an otherwise publishable article merely because the original brief requested extra details that were not needed and were left out.
 
 EDITORIAL READINESS
@@ -1406,10 +1529,12 @@ function evidenceGate(fields,cls,research){
   if(/anglian water/.test(blob)&&!/anglian/.test(srcBlob))reasons.push('Brief requires Anglian Water evidence but none was returned.');
   if(/nhs|nice/.test(blob)&&!/(nhs|nice)/.test(srcBlob))reasons.push('Brief requires NHS/NICE evidence but none was returned.');
   if(/fca|moneyhelper/.test(blob)&&!/(fca|moneyhelper)/.test(srcBlob))reasons.push('Brief requires FCA/MoneyHelper evidence but none was returned.');
-  return {pass:reasons.length===0,reasons};
+  const universal=briefEvidenceContract(fields,research);
+  if(!universal.pass)reasons.push(...universal.reasons);
+  return {pass:reasons.length===0,reasons:[...new Set(reasons)],contract:universal};
 }
 
-function editorialReadiness(result,publishGate,lockDecision,sources=[],fields={}){
+function editorialReadiness(result,publishGate,lockDecision,sources=[],fields={},research=null){
   const raw=(result?.editorial_readiness&&typeof result.editorial_readiness==='object')?result.editorial_readiness:{};
   let status=String(raw.status||'').toUpperCase().trim();
   const allowed=new Set(['READY','MINOR EDIT','REWORK','BLOCKED']);
@@ -1437,16 +1562,106 @@ function editorialReadiness(result,publishGate,lockDecision,sources=[],fields={}
   const body=String(result?.article_body||'').trim();
   const packageText=[title,result?.article_subhead,body,result?.summary_content,result?.newsletter_teaser,result?.social_facebook,result?.social_linkedin,result?.social_x].filter(Boolean).join(' ');
   const sourceBlob=(Array.isArray(sources)?sources:[]).map(s=>[s?.title,s?.supports,s?.url].filter(Boolean).join(' ')).join(' ');
-  const normalizeMoney=x=>String(x||'').toLowerCase().replace(/,/g,'').replace(/\s+/g,'');
-  const materialMoney=[...new Set((packageText.match(/£\s*\d+(?:\.\d+)?\s*(?:m|million|bn|billion)?/gi)||[]).map(normalizeMoney))];
-  const sourceNorm=normalizeMoney(sourceBlob);
-  const unsupportedMoney=materialMoney.filter(x=>{
-    const compact=x.replace('million','m').replace('billion','bn');
-    const alt=compact.replace('£','');
-    return !sourceNorm.includes(compact)&&!sourceNorm.includes(alt);
-  });
-  if(unsupportedMoney.length){
-    const shown=unsupportedMoney.slice(0,2).join(' / ');
+  const normalizeMoney=normalizeMoneyToken;
+  const traceability=moneyTraceability(packageText,research,sources);
+  const materialMoney=traceability.materialMoney;
+  const directMoney=new Set(traceability.supported);
+  const evidenceMoney=Array.isArray(traceability.evidenceMoney)?traceability.evidenceMoney:[];
+  const moneyValue=moneyClaimValue;
+  const wordNums={one:1,two:2,three:3,four:4,five:5,six:6,seven:7,eight:8,nine:9,ten:10,eleven:11,twelve:12,thirteen:13,fourteen:14,fifteen:15,sixteen:16,seventeen:17,eighteen:18,nineteen:19,twenty:20,thirty:30};
+  const multipliersIn=txt=>{
+    const out=[]; const low=String(txt||'').toLowerCase();
+    for(const [w,n] of Object.entries(wordNums))if(new RegExp(`\\b${w}\\b`,'i').test(low))out.push(n);
+    for(const m of low.matchAll(/(^|[^£\d])(\d{1,2})(?![\d.])/g)){const n=Number(m[2]); if(n>=2&&n<=31)out.push(n);}
+    return [...new Set(out)];
+  };
+  const derivedMoney=new Set();
+  const trustedMoney=()=>new Set([...directMoney,...derivedMoney]);
+  const approx=(a,b)=>Number.isFinite(a)&&Number.isFinite(b)&&Math.abs(a-b)<=Math.max(0.011,Math.abs(b)*0.001);
+  for(const token of materialMoney){
+    if(directMoney.has(token))continue;
+    const pos=packageText.toLowerCase().indexOf(token);
+    if(pos<0)continue;
+    const before=packageText.slice(Math.max(0,pos-220),pos);
+    const after=packageText.slice(pos+token.length,pos+token.length+100);
+    const around=`${before} ${after}`;
+    const target=moneyValue(token);
+    const factors=multipliersIn(around);
+    let derived=false;
+    for(const prior of trustedMoney()){
+      const ppos=before.toLowerCase().lastIndexOf(prior);
+      if(ppos<0)continue;
+      const base=moneyValue(prior);
+      for(const n of factors){
+        const product=base*n;
+        if(approx(product,target)){derived=true;break;}
+        const threshold=/\b(?:more than|over|at least|above)\s*$/i.test(before.slice(-24));
+        if(threshold&&Number.isInteger(target)&&product>target&&product<=target*1.5){derived=true;break;}
+      }
+      if(derived)break;
+    }
+    // v1.17.20 — transparent derived totals, range endpoints and differences.
+    // Arithmetic from already approved money inputs is not a new factual claim.
+    // Examples: £12.50–£15 + £26 => £38.50–£41; £40 is £1 more than £39.
+    if(!derived&&/\b(?:plus|total|combined|comes? to|adds? up to|including)\b/i.test(around)){
+      const operandTokens=[...new Set([...trustedMoney(),...evidenceMoney])];
+      const operandVals=operandTokens.map(prior=>moneyValue(prior)).filter(Number.isFinite);
+      for(let a=0;a<operandVals.length&&!derived;a++){
+        for(let b=a+1;b<operandVals.length;b++){
+          if(approx(operandVals[a]+operandVals[b],target)){derived=true;break;}
+        }
+      }
+    }
+    if(!derived&&/\b(?:difference|more than|less than|cheaper than|dearer than|higher than|lower than|only\s+£?\d+(?:\.\d+)?\s+more|only\s+£?\d+(?:\.\d+)?\s+less)\b/i.test(around)){
+      const operandTokens=[...new Set([...trustedMoney(),...evidenceMoney])];
+      const operandVals=operandTokens.map(prior=>moneyValue(prior)).filter(Number.isFinite);
+      for(let a=0;a<operandVals.length&&!derived;a++){
+        for(let b=a+1;b<operandVals.length;b++){
+          if(approx(Math.abs(operandVals[a]-operandVals[b]),target)){derived=true;break;}
+        }
+      }
+    }
+    if(derived)derivedMoney.add(token);
+  }
+  const supportedMoney=new Set([...directMoney,...derivedMoney]);
+  // Model QA sometimes flags a transparent arithmetic total even though every input is sourced.
+  // Remove only that narrow traceability edit; all other editorial edits remain intact.
+  for(let i=edits.length-1;i>=0;i--){
+    const e=edits[i];
+    const mentioned=extractMoneyTokens(String(e.original||''));
+    const traceOnly=/traceable|matching source|material figure/i.test(`${e.reason||''} ${e.replacement||''}`);
+    if(traceOnly&&mentioned.length&&mentioned.every(x=>supportedMoney.has(x)))edits.splice(i,1);
+  }
+  const unsupportedMoney=materialMoney.filter(x=>!supportedMoney.has(x));
+  const roundedEvidenceRepair=new Map();
+  for(const token of unsupportedMoney){
+    const target=moneyValue(token);
+    if(!Number.isFinite(target)||!Number.isInteger(target))continue;
+    let best=null;
+    for(const ev of evidenceMoney){
+      const exact=moneyValue(ev);
+      if(!Number.isFinite(exact)||Number.isInteger(exact))continue;
+      const delta=Math.abs(exact-target);
+      if(Math.round(exact)!==target||delta>0.11)continue;
+      if(!best||delta<best.delta)best={token:ev,exact,delta};
+    }
+    if(!best)continue;
+    const pos=packageText.toLowerCase().indexOf(token);
+    const before=pos>=0?packageText.slice(Math.max(0,pos-45),pos):'';
+    const after=pos>=0?packageText.slice(pos+token.length,pos+token.length+30):'';
+    const approximate=/\b(?:about|around|roughly|approximately|approx\.?|nearly|circa|just under|just over)\b/i.test(`${before} ${after}`);
+    if(approximate)supportedMoney.add(token);
+    else roundedEvidenceRepair.set(token,best.token);
+  }
+  const stillUnsupported=materialMoney.filter(x=>!supportedMoney.has(x));
+  const roundedEdits=stillUnsupported.filter(x=>roundedEvidenceRepair.has(x));
+  for(const token of roundedEdits.slice(0,3)){
+    const exact=roundedEvidenceRepair.get(token);
+    addEdit(token,exact,`Rounded money figure ${token} is close to approved evidence but is presented as an exact amount. Use the exact research-supported figure ${exact}, or explicitly label the rounded amount as approximate.`);
+  }
+  const genericUnsupported=stillUnsupported.filter(x=>!roundedEvidenceRepair.has(x));
+  if(genericUnsupported.length){
+    const shown=genericUnsupported.slice(0,2).join(' / ');
     addEdit(shown,'Attach a matching source in SOURCES / INTERNAL QA or remove/qualify the figure',`Material figure ${shown} is used in the package but is not traceable in the visible source support notes.`);
   }
 
@@ -1474,18 +1689,21 @@ function editorialReadiness(result,publishGate,lockDecision,sources=[],fields={}
 
   if(status==='READY'&&edits.length)status='MINOR EDIT';
   if(status==='MINOR EDIT'&&!edits.length)status='READY';
+  const publicationCheckNeeded=edits.length>0||status==='MINOR EDIT';
   if(status==='REWORK'||status==='BLOCKED')grade='';
   const rationaleBase=String(raw.rationale||'').trim();
   const rationale=status==='MINOR EDIT'&&edits.length
     ?`${rationaleBase?`${rationaleBase} `:''}${edits.length} small publication check${edits.length===1?'':'s'} flagged below.`.trim()
     :rationaleBase;
-  return {status,grade,rationale,suggested_edits:status==='MINOR EDIT'?edits:[]};
+  return {status,grade,rationale,suggested_edits:status==='MINOR EDIT'?edits:[],publication_check_needed:publicationCheckNeeded};
 }
 
-function packageBlock(result,sources,model,contentType='master'){
+function packageBlock(result,sources,model,contentType='master',isReady=false){
   const payload={
     version:'MASTER_ARTICLE_V1',content_type:['feature','short'].includes(String(contentType||'master').toLowerCase())?'SHORT ARTICLE':'FULL ARTICLE',model_used:model||'',
     article_subhead:String(result.article_subhead||'').trim(),
+    article_description:String(result.article_description||'').trim(),
+    short_content_description:String(result.short_content_description||'').trim(),
     editorial_stance:String(result.editorial_stance||'').trim(),
     editorial_strategy:(result.editorial_strategy&&typeof result.editorial_strategy==='object')?result.editorial_strategy:{},
     quality_scores:(result.quality_scores&&typeof result.quality_scores==='object')?result.quality_scores:{},
@@ -1495,8 +1713,10 @@ function packageBlock(result,sources,model,contentType='master'){
     featured_image_brief:String(result.featured_image_brief||'').trim(),featured_image_alt:String(result.featured_image_alt||'').trim(),
     newsletter_headline:titleCaseAllWords(result.newsletter_headline),newsletter_teaser:String(result.newsletter_teaser||'').trim(),
     cta_text:String(result.cta_text||'').trim(),
+    partner_expert_angle:String(result.partner_expert_angle||'').trim(),
+    reader_links:Array.isArray(result.reader_links)?result.reader_links.map(x=>({label:String(x?.label||'').trim(),url:cleanUrl(x?.url)})).filter(x=>x.url):[],
     social_facebook:String(result.social_facebook||'').trim(),social_linkedin:String(result.social_linkedin||'').trim(),social_x:String(result.social_x||'').trim(),
-    letterman_status:'Ready for Letterman',letterman_article_id:'',published_url:'',newsletter_queue_status:'Not queued',sync_status:'Manual',
+    letterman_status:isReady?'Ready for Letterman':'Needs Fix',letterman_article_id:'',published_url:'',newsletter_queue_status:'Not queued',sync_status:'Manual',
     evidence_summary:String(result.evidence_summary||'').trim(),
     editorial_readiness:(result.editorial_readiness&&typeof result.editorial_readiness==='object')?result.editorial_readiness:{status:'READY',grade:'B',rationale:'',suggested_edits:[]},
     sources
@@ -1525,7 +1745,7 @@ export default async(request)=>{
     if(!rawRecord)return json(404,{ok:false,error:'The selected section could not be found in Airtable.'});
     const record=cleanRecord(rawRecord);
     log('airtable_lookup_completed',{recordId:record.id,title:String(record.fields?.['Section Title']||'')});
-    const fields={...(record.fields||{}),__publicationName:String(data.publicationName||'').trim()};
+    const fields={...(record.fields||{}),__publicationName:String(data.publicationName||'').trim(),__factoryArticleMode:String(data.articleMode||'').trim()};
     // v3.22.2: length classification can only inspect Notes after the Airtable record exists.
     // Keeping this below `fields` prevents the Step 4 runtime ReferenceError that caused
     // every synchronous writer request to fail before writing even began.
@@ -1541,7 +1761,7 @@ export default async(request)=>{
     // Research checkpoints are reusable only when they were created by the current
     // research prompt version. Older checkpoints and legacy locked research packs may
     // contain source-selection behaviour that newer safety/geography gates are meant
-    // to replace, so they must trigger a fresh research pass instead of being silently reused.
+    // to replace, so they must trigger a fresh research pass instead of being reused.
     const reusableResearch=checkpointCompatible(savedResearch,fields,cls,key,record.id)
       ? savedResearch
       : null;
@@ -1613,11 +1833,15 @@ export default async(request)=>{
     let researchModel=String(process.env.OPENAI_RESEARCH_MODEL||process.env.OPENAI_PRODUCTION_MODEL||'gpt-5.6-luna').trim();
     if(cls!=='A — Question Only'){
       if(reusableResearch&&mode==='generate'){
-        research=reusableResearch.research;
+        // v1.14.3 — the central Article Contract validator is the single authority on
+        // research sufficiency. Generation receives an immutable copy of that approved
+        // pack; the writer may not loosen, tighten or otherwise reclassify research.
+        research=JSON.parse(JSON.stringify(reusableResearch.research));
         researchModel=reusableResearch.model||researchModel;
         traceLine('Research checkpoint reused','DONE',researchModel||'saved');
+        if(centrallyApprovedResearch(research))traceLine('Research authority lock','DONE','central validator approval preserved');
         await saveTrace();
-        log('research_checkpoint_reused',{sourceCount:Array.isArray(research.sources)?research.sources.length:0});
+        log('research_checkpoint_reused',{sourceCount:Array.isArray(research.sources)?research.sources.length:0,authorityLocked:centrallyApprovedResearch(research)});
       }else{
         researchModel='FAST-EVIDENCE-RSS-v1';
         traceLine('Evidence collector','DONE',researchModel);
@@ -1639,11 +1863,11 @@ export default async(request)=>{
         if(research.open_question_verified && research.research_status==='Sufficient'){
           gate={pass:true,reasons:[]};
         }
-        // v3.21.5: Step 3 is the FAST RESEARCH LANE. Do not hold the whole issue
-        // open while one article runs an expensive model/web recovery pass. Save the
-        // fast evidence pack and its honest claim-strength outcome first. Any item that
-        // is still insufficient can be deep-researched/replaced as an exception later.
-        if(mode!=='research' && (research.research_status!=='Sufficient'||!gate.pass)){
+        // v3.35.0 SURGERY: Step 3 owns research quality. A fast RSS pass is only
+        // discovery; when it is insufficient, the SAME Step 3 request must run targeted
+        // web recovery before deciding that the candidate is an evidence exception.
+        // This prevents good approved candidates being destroyed by a deliberately shallow lane.
+        if(research.research_status!=='Sufficient'||!gate.pass){
           traceLine('Targeted research recovery','START','fast pass insufficient');
           await saveTrace();
           log('research_recovery_started',{sourceCount:research.sources?.length||0,missing:research.missing_evidence?.length||0});
@@ -1742,9 +1966,14 @@ export default async(request)=>{
       }
     }
 
-    research=sanitizeResearchGeography(fields,research);
-    research=relaxNonCoreEvidenceDemands(fields,research);
-    research=applyEditorialEvidencePolicy(fields,research,cls);
+    // v1.14.3 — once central validation has approved a reusable Research Pack,
+    // generation must consume it exactly as saved. Post-validator policies are research
+    // concerns and are not allowed to mutate the pack during writing.
+    if(!(mode==='generate'&&centrallyApprovedResearch(research))){
+      research=sanitizeResearchGeography(fields,research);
+      research=relaxNonCoreEvidenceDemands(fields,research);
+      research=applyEditorialEvidencePolicy(fields,research,cls);
+    }
 
     if(mode==='research'){
       const decision=researchLockDecision(fields,research);
@@ -1765,7 +1994,7 @@ export default async(request)=>{
       ].join('\n');
       const cleanNotes=stripRuntimeBlocks(originalNotes).replace(/\n?RESEARCH PACK v1[\s\S]*?END RESEARCH PACK\s*/g,'').trim();
       const checkpoint=researchCheckpointBlock(key,research,researchModel,record.id);
-      const service=[`PRODUCTION SERVICE v3.9.4`,`Run ID: ${runId}`,`Stage: RESEARCH`,`Outcome: ${decision.code}`,`State: RESEARCH_COMPLETE`,`Writer: Not started — staged workflow`,`END PRODUCTION SERVICE`].join('\n');
+      const service=[`PRODUCTION SERVICE v3.42.0`,`Run ID: ${runId}`,`Stage: RESEARCH`,`Outcome: ${decision.code}`,`State: RESEARCH_COMPLETE`,`Writer: Not started — staged workflow`,`END PRODUCTION SERVICE`].join('\n');
       const notes=[cleanNotes,checkpoint,pack,service,traceBlock()].filter(Boolean).join('\n\n');
       const saved=await airtableRequest(TABLES.sections,{method:'PATCH',body:{records:[{id:record.id,fields:{
         'Source / Reference Link 1':retained[0]?.url||value(fields,'Source / Reference Link 1')||'',
@@ -1860,7 +2089,9 @@ export default async(request)=>{
       await saveTrace();
       log('writer_checkpoint_invalidated',{reason:writerCandidate.research_key?'research_key_mismatch':'legacy_checkpoint_without_research_key',sourceCount:research.sources?.length||0});
     }
-    const writerModel=String(process.env.OPENAI_WRITER_MODEL||process.env.OPENAI_PRODUCTION_MODEL||reusableWriter?.model||'gpt-5.6-luna').trim();
+    const primaryWriterModel=String(process.env.OPENAI_WRITER_MODEL||process.env.OPENAI_PRODUCTION_MODEL||reusableWriter?.model||'gpt-5.6-luna').trim();
+    const writerModel=data.forceFallbackWriter?(await alternateWriterModel(primaryWriterModel)||primaryWriterModel):primaryWriterModel;
+    if(data.forceFallbackWriter)log('writer_takeover_model_selected',{primary:primaryWriterModel,selected:writerModel});
     let writerRaw='',response={_model_used:writerModel};
     if(reusableWriter){
       writerRaw=String(reusableWriter.raw_output||'');
@@ -1872,7 +2103,7 @@ export default async(request)=>{
       traceLine('Writer model','DONE',writerModel||'auto-select');
       await saveTrace();
       log('openai_started',{productionClass:cls,useWeb:false,model:writerModel||'auto-select'});
-      response=await stage('Writer request',()=>createResponse({input:promptFor(fields,cls,research,contentType),useWeb:false,model:writerModel,timeoutMs:50000}),52000);
+      response=await stage('Writer request',()=>createWriterResponseWithFallback({input:promptFor(fields,cls,research,contentType),writerModel,timeoutMs:50000,traceLine,log}),118000);
       writerRaw=outputText(response);
       log('openai_completed',{model:response._model_used||'',outputChars:writerRaw.length});
       const checkpoint=writerCheckpointBlock(key,activeResearchKey,writerRaw,response._model_used||writerModel);
@@ -1916,28 +2147,37 @@ export default async(request)=>{
     const merged=[];
     for(const src of [...researchSources,...writerSources])if(src.url&&!merged.some(x=>x.url===src.url))merged.push(src);
     const sources=merged.slice(0,5);
-    const gate=evidenceGate(fields,cls,research);
-    const lockDecision=researchLockDecision(fields,research);
-    const editorialOutcome=evidenceOutcome(cls,research,gate);
-    const qa=(result.qa_result==='Pass'&&publishGate.pass&&lockDecision.code!=='BLOCKED')?'Pass':'Fix Required';
-    const outcome=qa==='Pass'?{code:lockDecision.code,label:lockDecision.code==='VERIFIED_NOW'?'Verified now':lockDecision.code==='EDITORIAL'?'Editorial — source checked':'Attributed report',missing:[],future_tests:editorialOutcome.future_tests||[],optional_missing:editorialOutcome.optional_missing||[]}:editorialOutcome;
+    const authorityLocked=centrallyApprovedResearch(research);
+    // v1.14.3 — the writer cannot overrule an approved Research Pack. For centrally
+    // validated research, evidence/state decisions are inherited from the locked pack.
+    // Writer QA is limited to the quality/safety of the drafted package itself.
+    const gate=authorityLocked?{pass:true,reasons:[],authority:'CENTRAL_ARTICLE_CONTRACT'}:evidenceGate(fields,cls,research);
+    const lockDecision=authorityLocked?lockedResearchDecision(research):researchLockDecision(fields,research);
+    const editorialOutcome=authorityLocked?{code:'COMPLETE',label:'Complete',missing:[],future_tests:Array.isArray(research?.future_tests)?research.future_tests:[],optional_missing:Array.isArray(research?.optional_missing)?research.optional_missing:[]}:evidenceOutcome(cls,research,gate);
+    const baseQa=(result.qa_result==='Pass'&&publishGate.pass&&lockDecision.code!=='BLOCKED')?'Pass':'Fix Required';
+    let outcome=baseQa==='Pass'?{code:lockDecision.code,label:lockDecision.code==='VERIFIED_NOW'?'Verified now':lockDecision.code==='EDITORIAL'?'Editorial — source checked':'Attributed report',missing:[],future_tests:editorialOutcome.future_tests||[],optional_missing:editorialOutcome.optional_missing||[]}:editorialOutcome;
     if(outcome.code!=='COMPLETE'){
       result.exception=[String(result.exception||'').trim(),...(outcome.missing||[])].filter(Boolean).join(' ');
       result.evidence_summary=[String(result.evidence_summary||'').trim(),String(research.research_summary||'').trim(),outcome.missing?.length?`Missing required-now evidence: ${outcome.missing.join('; ')}`:''].filter(Boolean).join(' ');
     }
-    result.editorial_readiness=editorialReadiness(result,publishGate,lockDecision,sources,fields);
+    result.editorial_readiness=editorialReadiness(result,publishGate,lockDecision,sources,fields,research);
+    const qa=(baseQa==='Pass'&&result.editorial_readiness?.status==='READY'&&!result.editorial_readiness?.publication_check_needed)?'Pass':'Fix Required';
+    if(qa!=='Pass'&&baseQa==='Pass')outcome={...editorialOutcome,code:'PUBLICATION_CHECK_REQUIRED',label:result.editorial_readiness?.rationale||'Publication check required before Ready.'};
+    result.article_title=String(value(fields,'Section Title')||result.article_title||'').trim();
     const priorNotes=removeWriterCheckpoints(originalNotes).replace(/\n?MASTER ARTICLE PACKAGE v1[\s\S]*?END MASTER ARTICLE PACKAGE\s*/g,'').replace(/\n?PRODUCTION SERVICE v[\d.]+[\s\S]*$/,'').trim();
-    const block=packageBlock(result,sources,response._model_used,contentType);
-    const serviceNotes=[block,'',`PRODUCTION SERVICE v3.9.4`,`Run ID: ${runId}`,`Stage: GENERATE`,`Writer research: Disabled — locked Research Pack only`,`Class: ${cls}`,`Outcome: ${outcome.code}`,`Research recovery: ${research?.recovery_used?'Used':'Not needed'}`,`Evidence: ${String(result.evidence_summary||'').trim()||String(research?.research_summary||'').trim()||'No summary returned.'}`,`Missing evidence: ${outcome.missing?.length?outcome.missing.join('; '):'None'}`,`Exception: ${qa==='Pass'?'None':String(result.exception||outcome.label)}`].join('\n');
+    const block=packageBlock(result,sources,response._model_used,contentType,qa==='Pass');
+    const serviceNotes=[block,'',`PRODUCTION SERVICE v3.42.0`,`Run ID: ${runId}`,`Stage: GENERATE`,`Writer research: Disabled — locked Research Pack only`,`Class: ${cls}`,`Outcome: ${outcome.code}`,`Research recovery: ${research?.recovery_used?'Used':'Not needed'}`,`Evidence: ${String(result.evidence_summary||'').trim()||String(research?.research_summary||'').trim()||'No summary returned.'}`,`Missing evidence: ${outcome.missing?.length?outcome.missing.join('; '):'None'}`,`Exception: ${qa==='Pass'?'None':String(result.exception||outcome.label)}`].join('\n');
     const update={
-      'Section Title':titleCaseAllWords(result.article_title||value(fields,'Section Title')),
+      'Section Title':String(value(fields,'Section Title')||result.article_title||'').trim(),
       'Section Final Copy':String(result.article_body||'').trim(),
       'CTA Text':String(result.cta_text||value(fields,'CTA Text')||'').trim(),
       'Source / Reference Link 1':sources[0]?.url||value(fields,'Source / Reference Link 1')||'',
       'Evidence Status':cls==='A — Question Only'?'Question Only':lockDecision.code==='ATTRIBUTED_REPORT'?'Reported — Attribution Required':lockDecision.code==='BLOCKED'?'Researching':'Verified',
       'Evidence Checked Date':new Date().toISOString().slice(0,10),
       'Section QA Result':qa,
-      'Section Status':qa==='Pass'?'Ready':'Researching',
+      // A writer/package problem is not a research problem. Keep centrally approved
+      // evidence out of Researching; the Factory will surface the saved package as NEEDS FIX.
+      'Section Status':qa==='Pass'?'Ready':authorityLocked?'Planned':'Researching',
       'Notes':`${priorNotes?`${priorNotes}\n\n${serviceNotes}`:serviceNotes}\n\n${traceBlock()}`
     };
     log('airtable_save_started',{qaResult:qa,bodyChars:String(result.article_body||'').length});
@@ -1985,3 +2225,6 @@ export default async(request)=>{
 };
 
 
+
+// C16 proof exports: test the real production gate/serializer without changing runtime behaviour.
+export {writerPublishabilityGate, packageBlock, stabiliseWriterPackage};

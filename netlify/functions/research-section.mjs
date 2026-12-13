@@ -1,7 +1,13 @@
+import {reviewFactoryArticle,reviewedPackageFields} from './_factory-editorial-review.mjs';
+import {generatedPackageState} from './_article-state-core.mjs';
 import {TABLES,airtableRequest,cleanRecord,json,publicError,readJson} from './_airtable.mjs';
+import {CURRENT_RESEARCH_PROMPT_VERSION} from './_production-contract.mjs';
 const titleCaseAllWords=v=>String(v||'').trim().replace(/(^|[\s—–:/([{])([a-z])/g,(m,p,c)=>p+c.toUpperCase());
-import {cleanUrl,createResponse,outputText,parseJsonText} from './_openai.mjs';
+import {cleanUrl,createResponse,createJsonResponse,outputText,parseJsonText,resolveConfiguredModel} from './_openai.mjs';
 import {RESEARCH_SOURCE_BANK} from './_research-source-bank.mjs';
+import {briefEvidenceContract} from './_factory-contract-core.mjs';
+import {evidenceProfile} from './_article-contract-core.mjs';
+import {moneyTraceability,extractMoneyTokens,normalizeMoneyToken,moneyClaimValue} from './_qa-contract-core.mjs';
 
 const ALLOWED_CLASSES=new Set(['A — Question Only','B — Light Proof','C — Evidence Heavy']);
 const value=(f,k)=>f?.[k]??'';
@@ -13,33 +19,18 @@ const WRITER_PROMPT_VERSION='TRAIL-BLAZE-HUMAN-VOICE-v1';
 
 function publicationContext(fields={}){
   const supplied=String(fields.__publicationName||fields['Publication Name']||'').trim();
-  const blob=[value(fields,'Section Title'),value(fields,'Core Reader Question'),value(fields,'Local Proof Needed'),value(fields,'Notes')].join(' ').toLowerCase();
-  let name=supplied,area='',country='England',councilDomain='',policeDomain='',visitDomain='';
-
-  // v3.18.25: publication identity is authoritative. Never infer Cambridge Taste Trail
-  // as Cambridgeshire merely because article copy contains the county name.
-  if(supplied){
-    area=supplied.replace(/\s+(Spotlight|Taste Trail|Pet Insider|Home Seller Insider|Business Pulse).*$/i,'').trim();
-    name=supplied;
+  const explicitArea=String(fields.__publicationArea||'').trim();
+  const explicitCountry=String(fields.__publicationCountry||'').trim();
+  const blob=[value(fields,'Section Title'),value(fields,'Core Reader Question'),value(fields,'Local Proof Needed')].join(' ').trim();
+  let name=supplied||'Publication',area=explicitArea,country=explicitCountry;
+  if(!area&&supplied){
+    area=supplied.replace(/\s+(Spotlight|Taste Trail|Pet Insider|Home Seller Insider|Property Investor Insider|Business Pulse|Newsletter).*$/i,'').trim()||supplied;
   }
-  if(!area){
-    if(/peterborough/.test(blob))area='Peterborough';
-    else if(/cambridgeshire/.test(blob))area='Cambridgeshire';
-    else if(/cambridge/.test(blob))area='Cambridge';
-    else if(/north norfolk/.test(blob))area='North Norfolk';
-    else if(/norwich/.test(blob))area='Norwich';
-    else if(/norfolk/.test(blob))area='Norfolk';
-    else area='the publication area';
-    name=name||area;
-  }
-
-  const areaLower=area.toLowerCase();
-  if(areaLower==='peterborough'){councilDomain='peterborough.gov.uk';policeDomain='cambs.police.uk';visitDomain='visitpeterborough.com';}
-  else if(areaLower==='cambridgeshire'||areaLower==='cambridge'){councilDomain='cambridgeshire.gov.uk';policeDomain='cambs.police.uk';visitDomain='visitcambridge.org';}
-  else if(/norfolk|norwich/.test(areaLower)){councilDomain='norfolk.gov.uk';policeDomain='norfolk.police.uk';visitDomain='visitnorfolk.com';}
-  return {name,area,country,location:`${area}, ${country}`,councilDomain,policeDomain,visitDomain};
+  if(!area)area='the publication area';
+  // Publication identity is supplied by Factory and is never inferred from article copy.
+  // Country/region are optional metadata, so the engine remains portable worldwide.
+  return {name,area,country,location:[area,country].filter(Boolean).join(', '),councilDomain:'',policeDomain:'',visitDomain:'',briefContext:blob};
 }
-
 function localityAnchors(fields={},ctx=publicationContext(fields)){
   const anchors=new Set();
   const add=v=>{const x=String(v||'').trim();if(x&&x!=='the publication area')anchors.add(x.toLowerCase())};
@@ -106,18 +97,20 @@ function inferredArticleMode(fields={}){
   const blob=`${title} ${q}`.toLowerCase();
   if(/\b(five|six|seven|eight|nine|ten|\d+)\b.*\b(places|ways|things|applications|pubs|restaurants|takeaways|attractions|ideas)|\blist\b|round[- ]?up/.test(blob))return 'LIST / ROUND-UP';
   if(/\b(sold|sale|collapsed|administration|administrator|council shake|reorganisation|delayed|decision|latest|today|rates today|what happens next|taxpayers?|announced|approved|refused)\b/.test(blob))return 'NEWS EXPLAINER';
-  if(/\b(best|worth (?:the )?(?:trip|journey)|recommend|recommendation|underrated|better than people expect|takeaway|restaurant|pub|attraction|hidden gem|where should|which .* worth|loyal following|keeps? people going back)\b/.test(blob))return 'RECOMMENDATION / DISCOVERY';
+  if(/\b(best|best for|where(?:'|’)?s best|where is best|where .* go|night out|cocktails?|bars?|nightlife|worth (?:the )?(?:trip|journey)|recommend|recommendation|underrated|better than people expect|takeaway|restaurant|pub|attraction|hidden gem|where should|which .* worth|loyal following|keeps? people going back)\b/.test(blob))return 'RECOMMENDATION / DISCOVERY';
   if(/better or worse|changed most|frustrat|debate|should .* be|what do people think/.test(blob))return 'DEBATE / READER VOICE';
   if(/mortgage|money|saving|should i|should you|how should|what should|advice|buyer|remortgage|health|pet|motoring/.test(blob))return 'CONVERSATION ADVICE';
   return 'PRACTICAL SERVICE';
 }
 function articleMode(fields={}){
+  const factoryOverride=normaliseWritingMode(fields.__factoryArticleMode||'');
+  if(factoryOverride)return factoryOverride;
   const notes=String(value(fields,'Notes')||'');
   const explicit=normaliseWritingMode((notes.match(/Writing mode:\s*([^\n]+)/i)||[])[1]||value(fields,'Writing Mode')||'');
   const inferred=inferredArticleMode(fields);
   if(!explicit)return inferred;
   const blob=[value(fields,'Section Title'),value(fields,'Core Reader Question')].join(' ').toLowerCase();
-  const strongDiscovery=/takeaway|restaurant|pub|attraction|worth (?:the )?(?:trip|journey)|recommend|underrated|hidden gem|loyal following|keeps? people going back/.test(blob);
+  const strongDiscovery=/takeaway|restaurant|pub|bar|cocktail|nightlife|night out|girls[’']? night|where(?:'|’)?s best|where is best|where .* go|attraction|worth (?:the )?(?:trip|journey)|recommend|underrated|hidden gem|loyal following|keeps? people going back/.test(blob);
   const strongNews=/sold|sale|collapsed|administration|administrator|reorganisation|delayed|decision|latest|today|what happens next|taxpayers?|announced|approved|refused/.test(blob);
   // Stabilisation rule: a stale planner mode must not overpower an obviously different reader job.
   // Manual overrides still win when the question is genuinely ambiguous.
@@ -130,11 +123,16 @@ function researchStrategy(fields={},cls='B — Light Proof'){
   const mode=articleMode(fields);
   const blob=[value(fields,'Section Title'),value(fields,'Core Reader Question'),value(fields,'Evidence Required')].join(' ').toLowerCase();
   const highRisk=/medical|health diagnosis|legal advice|court|criminal|investment|pension|mortgage recommendation|tax advice|benefit entitlement/.test(blob)||cls==='C — Evidence Heavy';
-  if(mode==='RECOMMENDATION / DISCOVERY'||mode==='LIST / ROUND-UP')return {mode,risk:'LIGHT',route:'MULTI_CANDIDATE',minimumCredible:2};
+  // The Article Contract outranks stale/underspecified writing-mode inference.
+  // Local priced venue/attraction comparisons retain their dedicated candidate discovery path.
+  if(mode==='RECOMMENDATION / DISCOVERY'||mode==='LIST / ROUND-UP'||contractRequiresMultipleFirstPartyExamples(fields))return {mode,risk:'LIGHT',route:'MULTI_CANDIDATE',minimumCredible:2};
+  // Other contracts requiring multiple named official/first-party/council/operator/landowner
+  // sources use authority-first discovery rather than generic RSS/news discovery.
+  if(contractRequiresMultipleAuthorityEvidence(fields))return {mode,risk:highRisk?'HIGH':'MEDIUM',route:'MULTI_AUTHORITY',minimumCredible:1};
   if(mode==='DEBATE / READER VOICE')return {mode,risk:'LIGHT',route:'EDITORIAL_FRAME',minimumCredible:2};
-  if(mode==='NEWS EXPLAINER')return {mode,risk:highRisk?'HIGH':'MEDIUM',route:'NEWS_ATTRIBUTION',minimumCredible:2};
-  if(mode==='CONVERSATION ADVICE')return {mode,risk:highRisk?'HIGH':'MEDIUM',route:'AUTHORITY_ADVICE',minimumCredible:2};
-  return {mode,risk:highRisk?'HIGH':'MEDIUM',route:'GENERAL',minimumCredible:2};
+  if(mode==='NEWS EXPLAINER')return {mode,risk:highRisk?'HIGH':'MEDIUM',route:'NEWS_ATTRIBUTION',minimumCredible:1};
+  if(mode==='CONVERSATION ADVICE')return {mode,risk:highRisk?'HIGH':'MEDIUM',route:'AUTHORITY_ADVICE',minimumCredible:1};
+  return {mode,risk:highRisk?'HIGH':'MEDIUM',route:'GENERAL',minimumCredible:1};
 }
 function trustedMediaSource(src={}){
   const blob=[src.url,src.title,src.source_type].join(' ').toLowerCase();
@@ -150,8 +148,8 @@ function applyEditorialEvidencePolicy(fields,research,cls){
   const required=Array.isArray(research.required_now_missing)?research.required_now_missing:[];
   const legacy=Array.isArray(research.missing_evidence)?research.missing_evidence:[];
   const trulyCore=(item)=>/identity|exact subject|wrong (?:country|geograph)|responsible body unknown|no credible|core premise|whether .* exists|existence .* not established/i.test(String(item||''));
-  const remaining=[...required,...legacy].filter(trulyCore);
-  const moved=[...required,...legacy].filter(x=>!trulyCore(x)&&!/^Research stage reported insufficient evidence\./i.test(String(x||'')));
+  const remaining=[...required,...legacy.filter(trulyCore)];
+  const moved=legacy.filter(x=>!trulyCore(x)&&!/^Research stage reported insufficient evidence\./i.test(String(x||'')));
   if((strategy.route==='MULTI_CANDIDATE'||strategy.route==='EDITORIAL_FRAME')&&credible.length>=strategy.minimumCredible){
     research.research_status='Sufficient';
     research.editorial_state='EDITORIAL';
@@ -179,7 +177,7 @@ function defaultCtaText(fields,result){
   if(/RECOMMENDATION|DISCOVERY|LIST|ROUND-UP/.test(mode))return 'Nominate your favourite';
   if(/DEBATE|CONTROVERSY/.test(mode))return 'Have your say';
   if(/NEWS|BREAKING/.test(mode)||/CHALLENGE|UNFILTERED/.test(stance))return 'Tell us what to investigate';
-  if(/CONVERSATION ADVICE|PRACTICAL SERVICE|COMPARISON|VALUE/.test(mode))return 'Save this guide';
+  if(/CONVERSATION ADVICE|PRACTICAL SERVICE|COMPARISON|VALUE/.test(mode))return 'Save this article';
   return 'Have your say';
 }
 function stabiliseWriterPackage(fields,result){
@@ -261,7 +259,7 @@ function checkpointCompatible(saved,fields,cls,currentKey,recordId=''){
   // records that pre-date section_record_id. Similar titles/questions are not enough:
   // two nearby venues or planning stories can look semantically alike while being
   // completely different real-world entities.
-  if(saved.section_record_id && recordId)return saved.section_record_id===recordId;
+  if(saved.section_record_id && recordId)return saved.section_record_id===recordId && saved.brief_key===currentKey;
   return saved.brief_key===currentKey;
 }
 
@@ -331,7 +329,6 @@ function lockedResearchFromNotes(notes){
   }
   return null;
 }
-const CURRENT_RESEARCH_PROMPT_VERSION='GEOGRAPHY-HARD-GATE-v3';
 function researchCheckpointBlock(key,research,model,sectionRecordId=''){
   return `MASTER ARTICLE RESEARCH CHECKPOINT v2\n${JSON.stringify({brief_key:key,section_record_id:String(sectionRecordId||''),research_prompt_version:CURRENT_RESEARCH_PROMPT_VERSION,saved_at:new Date().toISOString(),model:model||'',research},null,2)}\nEND MASTER ARTICLE RESEARCH CHECKPOINT`;
 }
@@ -344,6 +341,7 @@ function researchKey(research){
     status:String(research?.research_status||''),
     summary:String(research?.research_summary||''),
     resolved_subject:resolved,
+    entity_location_checks:Array.isArray(research?.entity_location_checks)?research.entity_location_checks:[],
     sources,
     required_now_missing:Array.isArray(research?.required_now_missing)?research.required_now_missing:[],
     future_tests:Array.isArray(research?.future_tests)?research.future_tests:[],
@@ -414,12 +412,30 @@ function evidenceFingerprint(x){
   const title=tokens(x.title||'').slice(0,12).sort().join(' ');
   return canonical+' | '+title;
 }
+function effectiveCurrentSignal(fields={}){
+  const notes=String(value(fields,'Notes')||'');
+  // A manual CREATE NEW edit means the current title/question is controlling.
+  // Legacy planner provenance must not seed or score research for the new concept.
+  if(/Manual plan edit rule:/i.test(notes))return '';
+  return (notes.match(/Current signal:\s*([^\n]+)/i)||[])[1]||'';
+}
+function currentSignalSemanticallyMatchesArticle(signalTitle='',fields={}){
+  const article=tokens([value(fields,'Section Title'),value(fields,'Core Reader Question')].join(' '));
+  const signal=tokens(signalTitle);
+  if(!article.length||!signal.length)return false;
+  const area=String(publicationArea(fields)||'').toLowerCase();
+  const ignore=new Set([area,'peterborough','cambridgeshire','cambridge','norfolk','spotlight','bank','holiday']);
+  const A=article.filter(w=>!ignore.has(w));
+  const B=new Set(signal.filter(w=>!ignore.has(w)));
+  const shared=A.filter(w=>B.has(w));
+  return shared.length>=2 && shared.length/Math.max(2,Math.min(A.length,B.size||1))>=0.22;
+}
 function relevanceScore(x,fields){
   const title=String(value(fields,'Section Title')||'');
   const q=String(value(fields,'Core Reader Question')||'');
   const proof=String(value(fields,'Local Proof Needed')||'');
   const notes=String(value(fields,'Notes')||'');
-  const current=(notes.match(/Current signal:\s*([^\n]+)/i)||[])[1]||'';
+  const current=effectiveCurrentSignal(fields);
   const need=tokens([title,q,proof,current].join(' '));
   const hay=new Set(tokens([x.title,x.description,x.source,x.url].join(' ')));
   let score=0;
@@ -510,12 +526,13 @@ async function editorAuthoritativeSource(fields){
 }
 function currentDiscoverySource(fields){
   const notes=String(value(fields,'Notes')||'');
-  const line=(notes.match(/Current signal:\s*([^\n]+)/i)||[])[1]||'';
-  const provenance=(notes.match(/Plan provenance:\s*([^\n]+)/i)||[])[1]||'';
+  const line=effectiveCurrentSignal(fields);
+  const provenance=/Manual plan edit rule:/i.test(notes)?'':((notes.match(/Plan provenance:\s*([^\n]+)/i)||[])[1]||'');
   const url=(provenance.match(/https?:\/\/\S+/i)||line.match(/https?:\/\/\S+/i)||[])[0]||'';
   if(!line||!url)return null;
   const parts=line.split('|').map(x=>x.trim());
   const headline=String(parts[0]||'').replace(/^Lead\s+\d+:\s*/i,'').trim();
+  if(!currentSignalSemanticallyMatchesArticle(headline,fields))return null;
   const publisher=String(parts[1]||'').trim();
   return {
     title:[headline,publisher].filter(Boolean).join(' — '),
@@ -530,7 +547,7 @@ function precisionAnchors(fields){
   const q=String(value(fields,'Core Reader Question')||'');
   const proof=String(value(fields,'Local Proof Needed')||'');
   const notes=String(value(fields,'Notes')||'');
-  const current=(notes.match(/Current signal:\s*([^\n]+)/i)||[])[1]||'';
+  const current=effectiveCurrentSignal(fields);
   const all=[title,q,proof,current].join(' ');
   const ctx=publicationContext(fields);
   const entities=[...new Set([...(all.match(/\bA\d{1,3}\b|\bNorfolk\b|\bPeterborough\b|\bCambridgeshire\b|\bCambridge\b|\bSuffolk\b|\bSEND\b|\bNHS\b|\bGigabit\b|\bKing'?s Lynn\b|\bGreat Yarmouth\b|\bNorwich\b|\bCromer\b|\bHunstanton\b/gi)||[]).map(x=>x.toLowerCase()),ctx.area.toLowerCase()].filter(Boolean))];
@@ -555,6 +572,17 @@ function precisionPass(x,fields){
   // Otherwise require locality/entity plus topic identity, or two independent topic groups.
   if(entityHits>=1&&topicHits>=1)return true;
   if(topicHits>=2)return true;
+  // Generic topic fallback for stories outside the old hard-coded topic groups.
+  // Require multiple CURRENT article terms so dictionary/grammar/general pages cannot pass.
+  const articleTokens=tokens([value(fields,'Section Title'),value(fields,'Core Reader Question'),value(fields,'Local Proof Needed')].join(' '));
+  const sourceTokens=new Set(tokens([x.title,x.description,x.supports,x.source,x.url].join(' ')));
+  const area=String(publicationArea(fields)||'').toLowerCase();
+  const ignored=new Set([area,'peterborough','cambridgeshire','cambridge','norfolk','spotlight','bank','holiday','people','really','actually','next','local']);
+  const shared=articleTokens.filter(w=>!ignored.has(w)&&sourceTokens.has(w));
+  const authority=sourceTypeFor(x.url,x.source);
+  if(entityHits>=1&&shared.length>=2)return true;
+  if(['official','local'].includes(authority)&&shared.length>=3)return true;
+  if(shared.length>=4)return true;
   return false;
 }
 
@@ -571,7 +599,7 @@ function sourceBankKeysForFields(fields={}){
   if(/pet|dog|cat|animal|vet/.test(blob))keys.push('pets');
   if(/road|motoring|car|parking|transport|a10|journey|crash|collision/.test(blob))keys.push('motoring','safety');
   if(/business|work|job|employer|recruit|company|opportunity|footballer/.test(blob))keys.push('business');
-  if(/restaurant|pub|food|cafe|café|lunch|dinner|drink|menu/.test(blob))keys.push('food');
+  if(/restaurant|pub|bar|cocktail|nightlife|night out|girls[’']? night|food|cafe|café|lunch|dinner|drink|menu/.test(blob))keys.push('food');
   if(/event|weekend|things to do|attraction|day trip|walk|coffee|pint/.test(blob))keys.push('events');
   if(/phone|landline|digital voice|broadband|telecom/.test(blob))keys.push('telecoms');
   if(/ambulance|fundraiser|charity|community/.test(blob))keys.push('community');
@@ -594,7 +622,7 @@ function deliveryContractForFields(fields={}){
   const digit=blob.match(/\b(\d{1,2})\b/); if(digit)count=Number(digit[1]);
   if(!count)for(const [w,n] of Object.entries(wordNums))if(new RegExp(`\\b${w}\\b`).test(blob)){count=n;break}
   let kind='GENERAL';
-  if(/restaurant|pub|food|cafe|café|lunch|dinner|drink|menu/.test(blob))kind='FOOD_VENUES';
+  if(/restaurant|pub|bar|cocktail|nightlife|night out|food|cafe|café|lunch|dinner|drink|menu/.test(blob))kind='FOOD_VENUES';
   else if(/things to do|event|weekend|attraction|day trip/.test(blob))kind='ACTIVITIES';
   else if(/walk/.test(blob))kind='WALKS';
   else if(/planning|new homes|development|application/.test(blob))kind='PLANNING';
@@ -608,17 +636,17 @@ function trustedDiscoveryLead(src={},fields={}){
   if(!src?.seeded_discovery||!cleanUrl(src.url))return false;
   if(wrongGeographySource(src,fields))return false;
   const title=String(src.title||'');
-  const current=String(value(fields,'Notes')||'').match(/Current signal:\s*([^\n]+)/i)?.[1]||'';
-  // A locked Smart Plan lead is allowed to establish that a story is being reported.
-  // It does not become official truth; downstream wording remains attributed/qualified.
-  return Boolean(title.trim()&&current.trim());
+  const current=effectiveCurrentSignal(fields);
+  // A locked Smart Plan lead may establish that a story is being reported only when
+  // it still matches the CURRENT edited article concept. Stale provenance is rejected.
+  return Boolean(title.trim()&&current.trim()&&currentSignalSemanticallyMatchesArticle(title,fields));
 }
 function guideEvidenceEligible(src={},fields={}){
   if(!cleanUrl(src.url)||wrongGeographySource(src,fields)||genericDriftSource(src))return false;
   const strategy=researchStrategy(fields||{},'B — Light Proof');
   if(!['MULTI_CANDIDATE','EDITORIAL_FRAME'].includes(strategy.route))return false;
   const rel=Number(src.relevance||relevanceScore(src,fields));
-  return rel>=2;
+  return rel>=2&&precisionPass(src,fields);
 }
 
 function articleSearchTerms(fields){
@@ -627,7 +655,7 @@ function articleSearchTerms(fields){
   const proof=String(value(fields,'Local Proof Needed')||'').trim();
   const evidence=String(value(fields,'Evidence Required')||'').trim();
   const notes=String(value(fields,'Notes')||'');
-  const current=(notes.match(/Current signal:\s*([^\n]+)/i)||[])[1]||'';
+  const current=effectiveCurrentSignal(fields);
   const compact=s=>String(s||'').replace(/[—–:?!(),"']/g,' ').replace(/\s+/g,' ').trim();
   const ctx=publicationContext(fields), area=ctx.area;
   const contract=deliveryContractForFields(fields);
@@ -635,10 +663,31 @@ function articleSearchTerms(fields){
   const core=compact(`${title} ${q}`).split(/\s+/).filter(w=>w.length>2&&!stop.test(w)).slice(0,14).join(' ');
   const queries=[];
   const add=x=>{x=compact(x).slice(0,180);if(x&&!queries.includes(x))queries.push(x)};
+  const key=tokens(`${title} ${q}`).filter(w=>!['peterborough','cambridgeshire','cambridge','norfolk','spotlight'].includes(w)).slice(0,8).join(' ');
+
+  // Current article identity comes first. This is especially important after a manual re-angle.
+  add(title);
+  if(key)add(`${area} ${key}`);
+  if(ctx.councilDomain&&key)add(`site:${ctx.councilDomain} ${key}`);
+  for(const domain of sourceBankDomainsForFields(fields).slice(0,2))if(key)add(`site:${domain} ${key}`);
+
+  // Portable UK consumer checks: use the reusable question framework, then localise with fresh proof.
+  if(/council tax band|wrong council tax band|challenge.*council tax|check.*council tax/i.test(`${title} ${q}`)){
+    add(`site:gov.uk council tax band check challenge Valuation Office Agency`);
+    add(`site:moneysavingexpert.com council tax band check challenge`);
+    add(`${area} council tax bands check challenge`);
+  }
 
   // Intent-first query plans stop count words such as “Three” becoming the search subject.
-  if(contract.kind==='FOOD_VENUES'){
-    add(`${area} restaurants pubs current menu 2026`); add(`${area} best restaurant pub local independent 2026`);
+  if(/night out|girls[’']? night|cocktail|nightlife|bar\b/i.test(`${title} ${q}`)){
+    add(`${area} bars cocktails restaurants nightlife current`);
+    add(`${area} girls night out bars restaurants cocktails`);
+    add(`${area} best bars restaurants evening atmosphere`);
+    add(`site:tripadvisor.co.uk ${area} bars nightlife restaurants`);
+    add(`site:opentable.co.uk ${area} restaurants bars`);
+    if(ctx.visitDomain)add(`site:${ctx.visitDomain} ${area} food drink nightlife`);
+  }else if(contract.kind==='FOOD_VENUES'){
+    add(`${area} restaurants pubs bars cocktails nightlife current 2026`); add(`${area} best restaurant pub bar girls night out local 2026`);
     if(ctx.visitDomain)add(`site:${ctx.visitDomain} ${area} food drink restaurants pubs`);
   }else if(contract.kind==='ACTIVITIES'){
     add(`${area} events attractions August 2026 prices`); add(`${area} things to do this weekend August 2026`);
@@ -666,8 +715,8 @@ function articleSearchTerms(fields){
 function isHardCurrentDecisionBrief(fields){
   const title=String(value(fields,'Section Title')||'');
   const question=String(value(fields,'Core Reader Question')||'');
-  const notes=String(value(fields,'Notes')||'');
-  const blob=`${title} ${question} ${notes}`.toLowerCase();
+  const evidence=String(value(fields,'Evidence Required')||'');
+  const blob=`${title} ${question} ${evidence}`.toLowerCase();
   return /\b(plans? (?:approved|refused)|planning (?:approval|approved|decision|permission)|development (?:approved|refused)|application (?:approved|refused)|council (?:approved|refused)|gets? (?:planning )?permission|permission granted)\b/.test(blob);
 }
 function hasDirectCurrentDecisionAuthority(sources=[]){
@@ -690,7 +739,7 @@ function currentDecisionEntityLock(fields,resolved,sources=[]){
   const official=sources.filter(x=>/official|primary/i.test(String(x?.source_type||''))||/\.gov\.uk|gov\.uk|planning|moderngov|council/i.test(String(x?.url||'')));
   const officialYears=official.flatMap(evidenceYears);
   const freshest=Math.max(0,...subjectYears,...officialYears);
-  // A current approval story must not silently switch to an older lookalike planning case.
+  // A current approval story must not switch to an older lookalike planning case.
   // Current-year or previous-year decision/application evidence is acceptable; older-only evidence is not.
   if(freshest && freshest < nowYear-1){
     return {pass:false,reason:`Current-news entity lock: the resolved planning evidence appears historical (latest identifiable year ${freshest}) rather than a current ${nowYear} decision. Do not substitute an older lookalike application; re-resolve the exact current scheme.`};
@@ -707,8 +756,298 @@ function cleanEvidenceSupportText(text=''){
   return t.replace(/\s+/g,' ').trim().slice(0,700);
 }
 
+function bingHtmlUrl(q){return `https://www.bing.com/search?setlang=en-GB&cc=gb&q=${encodeURIComponent(q)}`}
+function decodeHtmlEntities(s=''){
+  return String(s).replace(/&amp;/g,'&').replace(/&quot;/g,'"').replace(/&#39;|&apos;/g,"'").replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&nbsp;/g,' ');
+}
+function parseBingHtmlResults(html,query){
+  const out=[];const blocks=String(html||'').match(/<li[^>]+class="[^"]*b_algo[^"]*"[\s\S]*?<\/li>/gi)||[];
+  for(const block of blocks.slice(0,12)){
+    const a=block.match(/<h2[^>]*>[\s\S]*?<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i)||block.match(/<a[^>]+href="(https?:\/\/[^\"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+    if(!a)continue;
+    const url=decodeHtmlEntities(a[1]);
+    const title=stripTags(decodeHtmlEntities(a[2]));
+    const pm=block.match(/<p[^>]*>([\s\S]*?)<\/p>/i);
+    const description=pm?stripTags(decodeHtmlEntities(pm[1])):'';
+    if(title&&/^https?:\/\//i.test(url))out.push({title,url,description,source:hostOf(url),query,provider:'Bing Web'});
+  }
+  return out;
+}
+function requiredAuthorityCount(fields={}){
+  const blob=[value(fields,'Section Title'),value(fields,'Core Reader Question'),value(fields,'Local Proof Needed'),value(fields,'Evidence Required')].join(' ').toLowerCase();
+  const words={two:2,three:3,four:4,five:5,six:6,seven:7,eight:8,nine:9,ten:10};
+  const m=blob.match(/\bat least\s+(\d{1,2}|two|three|four|five|six|seven|eight|nine|ten)\b/);
+  if(m)return Number(m[1])||words[m[1]]||2;
+  if(/\b(several|multiple)\b/.test(blob))return 3;
+  return 0;
+}
+function contractRequiresMultipleAuthorityEvidence(fields={}){
+  const blob=[value(fields,'Section Title'),value(fields,'Core Reader Question'),value(fields,'Local Proof Needed'),value(fields,'Evidence Required')].join(' ').toLowerCase();
+  const authority=/\b(first[- ]party|official|council|authority|operator|landowner|regulator|provider|public body|government)\b/.test(blob);
+  const multiple=requiredAuthorityCount(fields)>=2||/\b(named|several|multiple)\b/.test(blob)&&/\b(places?|sites?|locations?|services?|providers?|operators?|rules?|tariffs?|car parks?|beaches?|venues?|schemes?|routes?|facilities?)\b/.test(blob);
+  const directFacts=/\b(current|exact|tariffs?|prices?|charges?|fees?|rules?|restrictions?|dates?|zones?|opening|eligibility|availability|conditions?)\b/.test(blob);
+  return Boolean(authority&&multiple&&directFacts);
+}
+function authorityIntentPhrase(fields={}){
+  const blob=[value(fields,'Core Reader Question'),value(fields,'Local Proof Needed'),value(fields,'Evidence Required')].join(' ').toLowerCase();
+  if(/parking|car park|tariff/.test(blob))return 'parking car park tariffs charges prices';
+  if(/beach|dog.*restriction|restriction.*dog/.test(blob))return 'beach dog access restrictions dates zones';
+  if(/permit|licen[cs]e/.test(blob))return 'permit licence rules fees eligibility';
+  if(/opening|hours/.test(blob))return 'opening hours access rules';
+  const keep=tokens(blob).filter(w=>!['current','official','first','party','named','several','multiple','evidence','required','need','exact','where','possible','enough','discuss','without','inventing'].includes(w)).slice(0,9);
+  return keep.join(' ')||'current rules prices details';
+}
+function contractRequiresRelativeLocationEvidence(fields={}){
+  const blob=[value(fields,'Section Title'),value(fields,'Core Reader Question'),value(fields,'Local Proof Needed'),value(fields,'Evidence Required')].join(' ').toLowerCase();
+  const relative=/\b(nearest|closest|farther|further|cheaper options?|walking|walkable|walk(?:ing)? trade[- ]?off|proximity|nearby|distance|how far|access comparison|relative location|location trade[- ]?off|central destinations?|city centre|town centre)\b/.test(blob);
+  const entities=/\b(car parks?|beaches?|venues?|stations?|stops?|shops?|restaurants?|pubs?|cafes?|attractions?|facilities?|sites?|locations?|services?|providers?|branches?|clinics?|schools?|parks?|chargers?)\b/.test(blob);
+  return Boolean(relative&&entities);
+}
+function relativeLocationIntentPhrase(fields={}){
+  const blob=[value(fields,'Core Reader Question'),value(fields,'Local Proof Needed'),value(fields,'Evidence Required')].join(' ').toLowerCase();
+  if(/parking|car park/.test(blob))return 'city centre parking map car park locations central destinations';
+  if(/station|rail|train|bus|stop/.test(blob))return 'official map locations station stops access';
+  if(/beach|coast/.test(blob))return 'official map beach access locations';
+  if(/clinic|hospital|gp|dentist/.test(blob))return 'official locations map access';
+  return 'official map locations proximity access';
+}
+function authoritySearchTerms(fields={}){
+  const ctx=publicationContext(fields), area=ctx.area;
+  const title=String(value(fields,'Section Title')||'').trim();
+  const q=String(value(fields,'Core Reader Question')||'').trim();
+  const intent=authorityIntentPhrase(fields);
+  const terms=[]; const add=x=>{x=String(x||'').replace(/\s+/g,' ').trim();if(x&&!terms.includes(x))terms.push(x)};
+  add(`${area} ${intent} official council`);
+  add(`${area} ${q||title} official`);
+  add(`${area} ${intent} first party`);
+  add(`site:gov.uk ${area} ${intent}`);
+  for(const domain of sourceBankDomainsForFields(fields).filter(d=>/gov\.uk|nhs\.uk|police\.uk|ofcom|ofgem|nationalhighways/.test(d)).slice(0,5))add(`site:${domain} ${area} ${intent}`);
+  if(contractRequiresRelativeLocationEvidence(fields)){
+    const locIntent=relativeLocationIntentPhrase(fields);
+    add(`${area} ${locIntent} official`);
+    add(`${area} ${locIntent} council`);
+    for(const domain of sourceBankDomainsForFields(fields).filter(d=>/gov\.uk|nhs\.uk|nationaltrust|visit|transport|rail/.test(d)).slice(0,4))add(`site:${domain} ${area} ${locIntent}`);
+  }
+  return terms.slice(0,12);
+}
+function authorityResultCandidate(x={},fields={}){
+  const url=cleanUrl(x.url); if(!url||wrongGeographySource(x,fields))return false;
+  const h=hostOf(url).toLowerCase();
+  if(/news\.google\.com|google\.com|bing\.com|facebook\.com|instagram\.com|youtube\.com/.test(h))return false;
+  const blob=[x.title,x.description,url].join(' ').toLowerCase();
+  const media=/bbc\.co\.uk|itv\.com|reuters\.com|sky\.com|edp24|eveningnews|peterboroughtoday|cambridge-news|cambridgeindependent|norfolklive/.test(h);
+  if(media)return false;
+  const type=sourceTypeFor(url,x.title||x.source||'');
+  const officialSignal=type==='official'||/council|borough|district|county|city council|official|authority|trust|estate|operator|government|\.gov\.uk/.test(blob);
+  return officialSignal&&precisionPass({...x,relevance:Math.max(6,Number(x.relevance||0))},fields);
+}
+async function authorityEvidencePack(fields,cls){
+  const queries=authoritySearchTerms(fields),jobs=[];
+  for(const q of queries)jobs.push(fetchTextFast(bingHtmlUrl(q),7000).then(r=>parseBingHtmlResults(r.text,q)));
+  const settled=await Promise.allSettled(jobs);
+  let raw=settled.flatMap(x=>x.status==='fulfilled'?x.value:[]).filter(x=>authorityResultCandidate(x,fields));
+  const seen=new Set(), candidates=[];
+  for(const x of raw){const url=cleanUrl(x.url);if(!url||seen.has(url))continue;seen.add(url);candidates.push(x);if(candidates.length>=8)break}
+  const enriched=[];
+  for(const x of candidates.slice(0,6)){
+    let supports=cleanEvidenceSupportText(x.description||`Official search result for ${x.query}`);
+    try{
+      const page=await fetchTextFast(x.url,6500);
+      const pageText=cleanEvidenceSupportText(page.text||'');
+      if(pageText.length>supports.length)supports=pageText.slice(0,1200);
+    }catch{}
+    enriched.push({title:String(x.title||'').slice(0,220),url:cleanUrl(x.url),supports,source_type:sourceTypeFor(x.url,x.title)==='official'?'official':'primary',relevance:10});
+  }
+  const required=requiredAuthorityCount(fields)||2;
+  const missing=[];
+  if(!enriched.length)missing.push('No direct official or first-party authority page was discovered for the Article Contract.');
+  return {
+    research_status:enriched.length?'Sufficient':'Insufficient',
+    research_summary:enriched.length?`Authority-first discovery retained ${enriched.length} direct official/first-party page${enriched.length===1?'':'s'} for Article Contract validation. Search/news results were discovery-only; direct pages were fetched for evidence.`:'Authority-first discovery found no direct official/first-party page. The article remains blocked.',
+    sources:enriched,
+    authority_collector:'ARTICLE-CONTRACT-AUTHORITY-DISCOVERY-v1',
+    authority_required_count:required,
+    editorial_state:'',
+    core_evidence_relaxed:false,
+    required_now_missing:missing,
+    missing_evidence:missing
+  };
+}
+
+function contractRequiresMultipleFirstPartyExamples(fields={}){
+  const contract=deliveryContractForFields(fields);
+  const blob=[value(fields,'Section Title'),value(fields,'Core Reader Question'),value(fields,'Local Proof Needed'),value(fields,'Evidence Required')].join(' ').toLowerCase();
+  const localExampleKind=['FOOD_VENUES','ACTIVITIES'].includes(contract.kind);
+  const explicitlyMultiple=/\b(several|multiple|at least (?:two|three|four|five|2|3|4|5)|compare|comparison|examples?|options?|which .*?(?:venues?|places?|restaurants?|pubs?|cafes?|café|takeaways?|attractions?))\b/.test(blob);
+  const firstPartyRequired=/first[- ]party|official (?:menu|site|website|page)|current (?:menu|prices?|offers?|availability)|menu (?:prices?|details?|inclusions?)|price.*(?:dish|offer|include)|(?:dish|offer).*price/.test(blob);
+  const priceComparison=contract.needsPrice&&/\b(which|what can|what does|around|under|less than|for a|for £|value|cheapest|cost|price)\b/.test(blob);
+  return Boolean(localExampleKind&&(firstPartyRequired||explicitlyMultiple||priceComparison));
+}
+function recommendationNeedsMultiple(fields={}){
+  const blob=[value(fields,'Section Title'),value(fields,'Core Reader Question'),value(fields,'Local Proof Needed'),value(fields,'Evidence Required')].join(' ').toLowerCase();
+  return contractRequiresMultipleFirstPartyExamples(fields)||/\b(best|top|where(?:'|’)?s best|where is best|where .* go|which .* places|recommendations?|girls.? night|night out)\b/.test(blob);
+}
+function recommendationIntentPhrase(fields={}){
+  const blob=[value(fields,'Section Title'),value(fields,'Core Reader Question'),value(fields,'Local Proof Needed'),value(fields,'Evidence Required')].join(' ').toLowerCase();
+  if(/sunday.*(?:lunch|roast)|roast.*sunday/.test(blob))return 'Sunday roast lunch menu prices';
+  if(/breakfast|full english/.test(blob))return 'breakfast full English menu prices';
+  if(/lunch/.test(blob))return 'lunch menu prices';
+  if(/dinner|evening meal/.test(blob))return 'dinner menu prices';
+  if(/cocktail|night out|nightlife|bar\b/.test(blob))return 'drinks cocktails menu prices opening';
+  if(/attraction|family of four|things to do/.test(blob))return 'tickets prices opening official';
+  return 'official menu prices current details';
+}
+function recommendationSearchTerms(fields={}){
+  const ctx=publicationContext(fields),area=ctx.area;
+  const title=String(value(fields,'Section Title')||'').trim();
+  const q=String(value(fields,'Core Reader Question')||'').trim();
+  const blob=`${title} ${q}`.toLowerCase();
+  const intent=recommendationIntentPhrase(fields);
+  const terms=[]; const add=x=>{x=String(x||'').replace(/\s+/g,' ').trim();if(x&&!terms.includes(x))terms.push(x)};
+  // Contract-first queries come before broad discovery. This prevents a priced local comparison
+  // from being satisfied by generic "best of" articles while first-party menus remain undiscovered.
+  if(contractRequiresMultipleFirstPartyExamples(fields)){
+    add(`${area} ${intent} official website`);
+    add(`${area} ${intent} venue menu`);
+    add(`${area} ${q||title} official menu`);
+  }
+  if(/night out|cocktail|bar\b|nightlife|girls.? night|drinks?/.test(blob)){
+    add(`${area} cocktail bars restaurants nightlife booking`);
+    add(`${area} bars cocktails dinner official website`);
+    add(`${area} restaurants cocktails late opening booking`);
+    add(`${area} nightlife bars restaurants reviews`);
+  }else if(/restaurant|food|lunch|dinner|cafe|café|takeaway|pub|roast/.test(blob)){
+    add(`${area} restaurants pubs cafes official menu booking`);
+    add(`${area} restaurants current menu reviews`);
+    add(`${area} pubs cafes food official website`);
+  }else{
+    add(`${area} ${q||title} official website`);
+    add(`${area} ${title} reviews`);
+    add(`${area} ${q||title}`);
+  }
+  return terms.slice(0,8);
+}
+function recommendationCandidateSearchTerms(fields={},candidate=''){
+  const area=publicationContext(fields).area;
+  const intent=recommendationIntentPhrase(fields);
+  const c=String(candidate||'').replace(/[\"“”]/g,'').trim();
+  if(!c)return [];
+  return [
+    `\"${c}\" ${area} ${intent} official`,
+    `\"${c}\" ${intent} menu`,
+    `\"${c}\" ${area} official website menu deals`
+  ];
+}
+function firstPartyCandidateResult(x={},candidate='',fields={}){
+  if(recommendationRejectedSource(x)||recommendationListingSource(x)||wrongGeographySource(x,fields))return false;
+  const candidateTokens=tokens(candidate).filter(w=>w.length>=3);
+  const blob=[x.title,x.description,hostOf(x.url)].join(' ').toLowerCase();
+  const matched=candidateTokens.filter(w=>blob.includes(w)).length;
+  return candidateTokens.length?matched>=Math.min(2,candidateTokens.length):false;
+}
+function firstPartyCandidateScore(x={},candidate='',fields={}){
+  let score=0; const blob=[x.title,x.description,x.url].join(' ').toLowerCase();
+  if(firstPartyCandidateResult(x,candidate,fields))score+=8;
+  if(/menu|food|drink|deal|offer|price|booking|book|opening|ticket/.test(blob))score+=3;
+  if(/£\s?\d|\b\d{1,3}\.\d{2}\b/.test(blob))score+=4;
+  const intent=recommendationIntentPhrase(fields).toLowerCase().split(/\s+/).filter(w=>w.length>3);
+  score+=Math.min(4,intent.filter(w=>blob.includes(w)).length);
+  return score;
+}
+async function enrichRecommendationCandidates(fields={},candidates=[]){
+  const jobs=[];
+  for(const c of candidates.slice(0,6)){
+    for(const q of recommendationCandidateSearchTerms(fields,c.candidate_name).slice(0,3)){
+      jobs.push(fetchTextFast(bingHtmlUrl(q),7000).then(r=>parseBingHtmlResults(r.text,q).map(x=>({x,c}))));
+    }
+  }
+  const settled=await Promise.allSettled(jobs);
+  const rows=settled.flatMap(x=>x.status==='fulfilled'?x.value:[]);
+  const best=new Map();
+  for(const row of rows){
+    const {x,c}=row; if(!firstPartyCandidateResult(x,c.candidate_name,fields))continue;
+    const url=cleanUrl(x.url); if(!url)continue;
+    const score=firstPartyCandidateScore(x,c.candidate_name,fields);
+    const prev=best.get(c.candidate_name.toLowerCase());
+    if(!prev||score>prev.score)best.set(c.candidate_name.toLowerCase(),{
+      score,
+      source:{title:String(x.title||'').slice(0,220),url,supports:cleanEvidenceSupportText(x.description||`First-party candidate search for ${c.candidate_name}`),source_type:'primary',relevance:Math.max(10,score),candidate_name:c.candidate_name}
+    });
+  }
+  return candidates.map(c=>best.get(c.candidate_name.toLowerCase())?.source||c);
+}
+function recommendationRejectedSource(x={}){
+  const h=hostOf(x.url), blob=[h,x.title,x.description].join(' ').toLowerCase();
+  if(!h)return true;
+  if(/news\.google\.com|google\.com|bing\.com/.test(h))return true;
+  if(/peterborough\.gov\.uk|cambridgeshire\.gov\.uk|norfolk\.gov\.uk/.test(h))return true;
+  if(/discoverpeterborough|visitcambridge|visitnorfolk/.test(h))return true;
+  if(/peterboroughtoday|cambridge-news|cambridgeindependent|edp24|stamfordmercury|spaldingtoday|bbc\.co\.uk|itv\.com|reuters\.com|sky\.com/.test(h))return true;
+  if(/bonfire|2004|ode to flares|cathedral|flag fen|nene park/.test(blob))return true;
+  return false;
+}
+function recommendationListingSource(x={}){
+  const h=hostOf(x.url).toLowerCase();
+  return /tripadvisor|designmynight|opentable|squaremeal|restaurantguru|yelp/.test(h);
+}
+function candidateNameFromResult(x={},fields={}){
+  const area=publicationContext(fields).area;
+  const areaEsc=String(area).replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+  const clean=s=>String(s||'').replace(new RegExp(`\\b${areaEsc}\\b`,'ig'),'').replace(/\s+/g,' ').trim();
+  const parts=stripTags(String(x.title||'')).split(/\s+[|–—-]\s+/).map(clean).filter(Boolean);
+  const generic=/^(menu|menus|food|food menu|food and drink|drinks?|deals?|offers?|sunday lunch|sunday roast|roast dinner|book(?:ing)?|home|official site|restaurant|pub|cafe|café|prices?|opening times?)$/i;
+  let t=parts.find(p=>!generic.test(p)&&p.length>=3&&p.length<=90)||parts[0]||'';
+  if(!t||t.length<3||t.length>90)return '';
+  if(/^(best|top|things to do|restaurants|bars|pubs|nightlife|food and drink|the \d+ best)/i.test(t))return '';
+  if(/\b(best|top \d+|things to do|guide|reviews? of|tripadvisor)\b/i.test(t)&&recommendationListingSource(x))return '';
+  return t;
+}
+
+async function recommendationEvidencePack(fields,cls){
+  const queries=recommendationSearchTerms(fields); const jobs=[];
+  for(const q of queries)jobs.push(fetchTextFast(bingHtmlUrl(q),7000).then(r=>parseBingHtmlResults(r.text,q)));
+  const settled=await Promise.allSettled(jobs); let raw=settled.flatMap(x=>x.status==='fulfilled'?x.value:[]);
+  raw=raw.filter(x=>!recommendationRejectedSource(x)&&!wrongGeographySource(x,fields));
+  const seenUrl=new Set(), candidates=[], listings=[];
+  for(const x of raw){
+    const url=cleanUrl(x.url);if(!url||seenUrl.has(url))continue;seenUrl.add(url);
+    const candidate=candidateNameFromResult(x,fields);
+    const source={title:String(x.title||'').slice(0,220),url,supports:cleanEvidenceSupportText(x.description||`Current web result for ${x.query}`),source_type:recommendationListingSource(x)?'review':'venue',relevance:9,candidate_name:candidate};
+    if(recommendationListingSource(x)){if(listings.length<2)listings.push(source);continue}
+    if(candidate&&!candidates.some(y=>y.candidate_name.toLowerCase()===candidate.toLowerCase()))candidates.push(source);
+    if(candidates.length>=6)break;
+  }
+  // Two-stage local discovery: candidate names may come from broad search, but a priced/comparison
+  // contract then searches each candidate again for its own menu/deal/ticket page. Secondary lists
+  // are discovery aids only and cannot become the evidence spine for first-party requirements.
+  const enriched=contractRequiresMultipleFirstPartyExamples(fields)?await enrichRecommendationCandidates(fields,candidates):candidates;
+  const firstParty=enriched.filter(x=>String(x.source_type||'').toLowerCase()==='primary');
+  const required=recommendationNeedsMultiple(fields)?3:1;
+  const enoughCandidates=enriched.length>=required;
+  const enoughFirstParty=!contractRequiresMultipleFirstPartyExamples(fields)||firstParty.length>=Math.min(required,3);
+  const enough=enoughCandidates&&enoughFirstParty;
+  const chosen=[...enriched.slice(0,6),...listings.slice(0,2)].slice(0,8);
+  const missing=[];
+  if(!enoughCandidates)missing.push(`Need ${required} named current local candidate${required===1?'':'s'} before recommendation writing.`);
+  if(!enoughFirstParty)missing.push(`Need ${Math.min(required,3)} current first-party candidate page${Math.min(required,3)===1?'':'s'} that directly support the promised local comparison.`);
+  return {
+    research_status:enough?'Sufficient':'Insufficient',
+    research_summary:enough?`Dedicated first-party discovery found ${enriched.length} named current candidate${enriched.length===1?'':'s'} for ${publicationContext(fields).area}, including ${firstParty.length} direct candidate page${firstParty.length===1?'':'s'}. Secondary lists were used for discovery only.`:`Dedicated first-party discovery found ${enriched.length} named candidate${enriched.length===1?'':'s'} but only ${firstParty.length} direct first-party candidate page${firstParty.length===1?'':'s'}. The article remains blocked until the delivery contract is evidenced.`,
+    sources:chosen,
+    named_candidates:enriched.map(x=>x.candidate_name),
+    recommendation_collector:'LOCAL-FIRST-PARTY-DISCOVERY-v2',
+    editorial_state:enough?'EDITORIAL':'',
+    core_evidence_relaxed:false,
+    required_now_missing:missing,
+    missing_evidence:missing
+  };
+}
+
 async function fastEvidencePack(fields,cls){
   if(cls==='A — Question Only')return {research_status:'Sufficient',research_summary:'Question-only article; no research required.',sources:[],missing_evidence:[]};
+  const strategy=researchStrategy(fields,cls);
+  if(strategy.route==='MULTI_AUTHORITY')return authorityEvidencePack(fields,cls);
+  if(strategy.route==='MULTI_CANDIDATE')return recommendationEvidencePack(fields,cls);
   const queries=articleSearchTerms(fields);
   const jobs=[];
   for(const q of queries.slice(0,5))jobs.push(fetchTextFast(bingWebUrl(q)).then(r=>parseRssEvidence(r.text,q,'Bing Web RSS')));
@@ -788,6 +1127,10 @@ function independentQuestionSearchTerms(fields){
   const compact=x=>String(x||'').replace(/[—–:?!(),"']/g,' ').replace(/\s+/g,' ').trim();
   const ctx=publicationContext(fields), area=ctx.area;
   const terms=[compact(q),compact(`${area} ${q}`),compact(title),compact(`${area} ${title}`)];
+  if(/council tax band|wrong council tax band|challenge.*council tax|check.*council tax/i.test(`${title} ${q}`)){
+    terms.unshift('site:gov.uk council tax band check challenge Valuation Office Agency');
+    terms.unshift('site:moneysavingexpert.com council tax band check challenge');
+  }
   if(/child|read|book|liter/i.test(`${title} ${q}`)){
     terms.push(compact(`${area} libraries ${q}`));
     terms.push(compact(`site:booktrust.org.uk ${q}`));
@@ -862,6 +1205,7 @@ EDITORIAL MODE
 Mode: ${strategy.mode}
 Research route: ${strategy.route}
 Risk level: ${strategy.risk}
+Claim/evidence profile: ${JSON.stringify(evidenceProfile(fields))}
 
 ARTICLE
 Title: ${title}
@@ -887,7 +1231,9 @@ TASK
 5. This publication is ${ctx.name}. The required geography is ${ctx.location}. Reject same-name places outside the UK publication area.
 3. For roads/potholes, identify the accountable highway authority and find the most direct official council, committee, contract, scheme or GOV.UK source.
 4. Use the best evidence proportionate to the article. Primary/official sources are preferred where available, but credible established media, specialist sources, venue/business sources and named public statements may be sufficient for ordinary local journalism. Do not block a publishable story merely because every material fact is not repeated in a council PDF. Keep an internal source trail; attribution in finished copy is required only when the identity of the speaker/source is relevant or a material claim remains uncertain.
-5. Return 2-6 distinct useful sources. Map each source to a specific claim. For recommendation/list/discovery work, deliberately find multiple credible candidates and current details; review sentiment may be summarised only when supported across more than one traceable review/source. Never fabricate anonymous consensus.
+5. Use SOURCE SUFFICIENCY, not source quantity. One strong source may be enough for a straightforward factual article when it directly establishes the core facts. Add sources only when they contribute a different fact, local detail, current figure, comparison, opposing position or review evidence. For recommendation/list/discovery work, deliberately find multiple credible named candidates and current details; review sentiment may be summarised only when supported by traceable reviews. Never fabricate anonymous consensus. Keep source names and URLs internal unless attribution is genuinely necessary to the reader-facing truth of a disputed, attributed or still-moving claim.
+5A. FIRST-PARTY MULTI-EXAMPLE RECOVERY: when the Article Contract requires several current local examples with prices, inclusions, menus, tickets or availability, use a two-stage search. First discover candidate names if needed. Then search EACH candidate's own official/business website, menu, deals, booking or ticket page. Secondary "best of", review and newspaper pages are discovery-only and do not satisfy the promised price/inclusion evidence. Do not return Sufficient until enough direct candidate pages satisfy the delivery contract.
+5B. RELATIVE-LOCATION EVIDENCE: when the Article Contract asks which option is nearer, farther, more central, more walkable, easier to reach, or asks for a walking/proximity/access trade-off, retrieve authoritative spatial context as well as the underlying factual evidence. Prefer official council/operator/landowner maps, official location directories, transport maps, venue/estate maps, or direct first-party location pages. RETAIN the map/location source in the returned sources if it is used to support the comparison. Exact walking minutes or distances require a source that states or calculates them; never invent them. An authoritative map or set of official addresses may support cautious relative wording such as north/south of the centre, closer to a named destination, or on the edge of the central area when that relationship is directly evident. If the spatial relationship is not directly supported, leave it REQUIRED_NOW rather than guessing. This rule is generic and applies to parking, transport, venues, clinics, attractions, beaches, branches and any other location-comparison brief.
 6. Separate missing evidence by timing:
    - REQUIRED_NOW blocks publication today.
    - FUTURE_TEST is an outcome not yet knowable and must be framed as a question, not a blocker.
@@ -896,18 +1242,21 @@ TASK
 8. If the exact subject cannot be verified, return Insufficient and say what identity or official confirmation is missing.
 9. CURRENT PLANNING / APPROVAL STORIES: resolve the applicant/business/person, exact site/address or settlement, planning authority and application/decision reference where possible. Search the relevant UK council planning/decision material. Do not return Sufficient for an approval explainer from a single newspaper/RSS headline alone. Require direct official/primary confirmation of the decision or, if that is genuinely unavailable, at least two independent article-specific local sources plus a clearly resolved subject and authority. CURRENT-NEWS ENTITY LOCK: do not substitute an older planning case merely because it shares the same category (for example another dog groomer, gym or housing scheme). A current lead must resolve to current-year or recent decision evidence that matches the place, proposal and authority; if only an older lookalike case can be found, return Insufficient and say the current entity still needs resolving.
 10. Geography is hard-gated to ${ctx.location}. Remove results from same-name places outside the UK. For Norfolk specifically, reject Norfolk, Virginia and US property/university/company results.
+10A. NAMED-ENTITY LOCATION CHECK: for every business, venue, attraction, organisation or named local service you expect the writer could use as a local example, verify its actual location from a direct/credible source. Add one entity_location_checks row per named entity. Do not mark an entity local merely because a search result mentions the publication area. If its location is outside ${ctx.location}, set inside_publication_geography false and keep it out of the usable local examples unless the article explicitly needs an outside-area comparison.
 
 Return ONLY valid JSON:
-{"research_status":"Sufficient or Insufficient","editorial_state":"VERIFIED|ATTRIBUTED|EDITORIAL|BLOCKED","resolved_subject":{"name":"","location":"","responsible_body":"","reference":"","confidence":"high/medium/low"},"research_summary":"","sources":[{"title":"","url":"","supports":"","source_type":"official/primary/local/discovery/other","reader_facing":true}],"required_now_missing":[],"future_tests":[],"optional_missing":[],"missing_evidence":[]}`;
+{"research_status":"Sufficient or Insufficient","editorial_state":"VERIFIED|ATTRIBUTED|EDITORIAL|BLOCKED","resolved_subject":{"name":"","location":"","responsible_body":"","reference":"","confidence":"high/medium/low"},"entity_location_checks":[{"name":"","claimed_locality":"","verified_location":"","inside_publication_geography":true,"source_url":""}],"research_summary":"","sources":[{"title":"","url":"","supports":"","source_type":"official/primary/local/discovery/other","reader_facing":true}],"required_now_missing":[],"future_tests":[],"optional_missing":[],"missing_evidence":[]}`;
 }
 async function recoverEvidencePack(fields,cls,firstPass,model){
-  const response=await createResponse({
+  const jsonResult=await createJsonResponse({
     input:recoveryResearchPrompt(fields,cls,firstPass),
     useWeb:true,
-    model:String(model||process.env.OPENAI_RESEARCH_MODEL||process.env.OPENAI_PRODUCTION_MODEL||'gpt-5.6-luna').trim(),
-    timeoutMs:RECOVERY_BUDGET_MS
+    model:resolveConfiguredModel(model),
+    timeoutMs:RECOVERY_BUDGET_MS,
+    repairTimeoutMs:22000
   });
-  const recovered=parseJsonText(outputText(response));
+  const response=jsonResult.response;
+  const recovered=jsonResult.data;
   const recoveredSources=(Array.isArray(recovered.sources)?recovered.sources:[]).map(x=>({
     title:String(x.title||'').trim(),
     url:cleanUrl(x.url),
@@ -921,6 +1270,7 @@ async function recoverEvidencePack(fields,cls,firstPass,model){
   const optionalMissing=Array.isArray(recovered.optional_missing)?recovered.optional_missing.map(x=>String(x||'').trim()).filter(Boolean):[];
   const legacyMissing=Array.isArray(recovered.missing_evidence)?recovered.missing_evidence.map(x=>String(x||'').trim()).filter(Boolean):[];
   const resolved=(recovered.resolved_subject&&typeof recovered.resolved_subject==='object')?recovered.resolved_subject:{};
+  const entityLocationChecks=Array.isArray(recovered.entity_location_checks)?recovered.entity_location_checks.map(x=>({name:String(x?.name||'').trim(),claimed_locality:String(x?.claimed_locality||'').trim(),verified_location:String(x?.verified_location||'').trim(),inside_publication_geography:x?.inside_publication_geography===true,source_url:cleanUrl(x?.source_url||'')})).filter(x=>x.name):[];
   const hasResolvedSubject=Boolean(String(resolved.name||'').trim());
   const hasEvidence=merged.length>0;
   // Editorial timing rule: future outcomes and optional detail do not make today's research insufficient.
@@ -947,6 +1297,7 @@ async function recoverEvidencePack(fields,cls,firstPass,model){
     optional_missing:optionalMissing,
     missing_evidence:requiredNow.length?requiredNow:legacyMissing.filter(x=>!futureTests.includes(x)&&!optionalMissing.includes(x)),
     resolved_subject:resolved,
+    entity_location_checks:entityLocationChecks,
     recovery_used:true,
     recovery_model:response._model_used||model||'',
     editorial_state:String(recovered.editorial_state||'').toUpperCase()
@@ -1007,7 +1358,7 @@ function relaxOpenQuestionEvidenceDemands(fields,research){
 
   const required=Array.isArray(research.required_now_missing)?research.required_now_missing:[];
   const legacy=Array.isArray(research.missing_evidence)?research.missing_evidence:[];
-  const moved=[...required,...legacy].filter(nonBlocking);
+  const moved=legacy.filter(nonBlocking);
   const movedSet=new Set(moved);
   research.required_now_missing=required.filter(x=>!movedSet.has(x));
   research.missing_evidence=legacy.filter(x=>!movedSet.has(x) && !/^Research stage reported insufficient evidence\./i.test(String(x||'')));
@@ -1046,7 +1397,7 @@ function relaxNonCoreEvidenceDemands(fields,research){
 
   const required=Array.isArray(research.required_now_missing)?research.required_now_missing:[];
   const legacy=Array.isArray(research.missing_evidence)?research.missing_evidence:[];
-  const moved=[...required,...legacy].filter(canBeOptional);
+  const moved=legacy.filter(canBeOptional);
   if(!moved.length) return research;
   const movedSet=new Set(moved);
   research.required_now_missing=required.filter(x=>!movedSet.has(x));
@@ -1289,6 +1640,9 @@ STYLE, AUDIENCE AND SAFETY
 - Apply three reader tests: PUB TEST (would a normal person say it this way?), FACEBOOK TEST (would someone who clicked keep reading?), SO WHAT TEST (does the reader quickly understand why it affects them?).
 - NEVER use these recurring AI/filler words or phrases in reader-facing copy: useful, practical, meaningful, straightforward, key question, important distinction, crucial, navigate, 'The question is…' and 'That matters because…'. Avoid 'whether' and 'matters' unless the sentence genuinely cannot be written more naturally. Replace them with specific everyday wording.
 - LOCALISATION GATE: the finished article must not be publishable in another location simply by swapping the place name. When the subject supports it, use several verified named towns, roads, venues, businesses, current prices, figures, official decisions or other local examples. Local proof should do real editorial work, not decorate generic copy.
+- LOCAL NAME DISCIPLINE: do not keep repeating the publication area just to make generic copy sound local. Use the place name where it adds real evidence, orientation or reader relevance; elsewhere let the local proof carry the localisation.
+- WORKED EXAMPLE RULE: when a finance, property, household-cost or other explainer would become clearer with numbers, include at least one concrete worked example using realistic round-number figures. Clearly label it illustrative unless the exact figures/place are sourced. A named neighbourhood or local place may be used illustratively only when the wording makes that clear.
+- TRANSIENT FIGURE RULE: rates, prices and other fast-changing figures must have an exact source/date context in the copy or be omitted. Never use vague snapshot wording such as “at one point”.
 - Genuine local voices or partner-supplied comments may be used when supplied and attributed. NEVER invent reader comments, quotes, consensus or local opinion. If genuine local voices are unavailable, the article may ask readers for them for a follow-up.
 - Never invent recommendations, prices, dates, businesses or factual claims.
 - Use named local proof only where supported by the supplied research pack.
@@ -1331,7 +1685,7 @@ STYLE, AUDIENCE AND SAFETY
 EDITORIAL BRAIN — PLAN THE HUMAN STORY BEFORE WRITING
 - Facts are the foundation, not the finished article. Use the verified facts to create truthful curiosity, relevance, opinion and discussion.
 - The reader should feel invited into the story, not lectured, processed or handed a pile of facts.
-- Before drafting, silently decide: WHO CARES, WHY NOW, HUMAN EMOTION, MAIN TENSION, LOCAL RELEVANCE, PRACTICAL PAYOFF, SHARE REASON and CONVERSATION STARTER.
+- Before drafting, decide: WHO CARES, WHY NOW, HUMAN EMOTION, MAIN TENSION, LOCAL RELEVANCE, PRACTICAL PAYOFF, SHARE REASON and CONVERSATION STARTER.
 - Start from the human moment, frustration, hope, surprise, decision or everyday consequence — not from the category, institution or press-release wording.
 - Make the opening create an honest "I want to know more" response within the first 2-3 short paragraphs.
 - Apply the FRIEND TEST: is there a clear reason a reader would send this to a friend, partner, neighbour or colleague? Make that reason visible in the copy without saying "share this".
@@ -1493,10 +1847,12 @@ function evidenceGate(fields,cls,research){
   if(/anglian water/.test(blob)&&!/anglian/.test(srcBlob))reasons.push('Brief requires Anglian Water evidence but none was returned.');
   if(/nhs|nice/.test(blob)&&!/(nhs|nice)/.test(srcBlob))reasons.push('Brief requires NHS/NICE evidence but none was returned.');
   if(/fca|moneyhelper/.test(blob)&&!/(fca|moneyhelper)/.test(srcBlob))reasons.push('Brief requires FCA/MoneyHelper evidence but none was returned.');
-  return {pass:reasons.length===0,reasons};
+  const universal=briefEvidenceContract(fields,research);
+  if(!universal.pass)reasons.push(...universal.reasons);
+  return {pass:reasons.length===0,reasons:[...new Set(reasons)],contract:universal};
 }
 
-function editorialReadiness(result,publishGate,lockDecision,sources=[],fields={}){
+function editorialReadiness(result,publishGate,lockDecision,sources=[],fields={},research=null){
   const raw=(result?.editorial_readiness&&typeof result.editorial_readiness==='object')?result.editorial_readiness:{};
   let status=String(raw.status||'').toUpperCase().trim();
   const allowed=new Set(['READY','MINOR EDIT','REWORK','BLOCKED']);
@@ -1524,16 +1880,97 @@ function editorialReadiness(result,publishGate,lockDecision,sources=[],fields={}
   const body=String(result?.article_body||'').trim();
   const packageText=[title,result?.article_subhead,body,result?.summary_content,result?.newsletter_teaser,result?.social_facebook,result?.social_linkedin,result?.social_x].filter(Boolean).join(' ');
   const sourceBlob=(Array.isArray(sources)?sources:[]).map(s=>[s?.title,s?.supports,s?.url].filter(Boolean).join(' ')).join(' ');
-  const normalizeMoney=x=>String(x||'').toLowerCase().replace(/,/g,'').replace(/\s+/g,'');
-  const materialMoney=[...new Set((packageText.match(/£\s*\d+(?:\.\d+)?\s*(?:m|million|bn|billion)?/gi)||[]).map(normalizeMoney))];
-  const sourceNorm=normalizeMoney(sourceBlob);
-  const unsupportedMoney=materialMoney.filter(x=>{
-    const compact=x.replace('million','m').replace('billion','bn');
-    const alt=compact.replace('£','');
-    return !sourceNorm.includes(compact)&&!sourceNorm.includes(alt);
-  });
-  if(unsupportedMoney.length){
-    const shown=unsupportedMoney.slice(0,2).join(' / ');
+  const normalizeMoney=normalizeMoneyToken;
+  const traceability=moneyTraceability(packageText,research,sources);
+  const materialMoney=traceability.materialMoney;
+  const directMoney=new Set(traceability.supported);
+  const moneyValue=moneyClaimValue;
+  const wordNums={one:1,two:2,three:3,four:4,five:5,six:6,seven:7,eight:8,nine:9,ten:10,eleven:11,twelve:12,thirteen:13,fourteen:14,fifteen:15,sixteen:16,seventeen:17,eighteen:18,nineteen:19,twenty:20,thirty:30};
+  const multipliersIn=txt=>{
+    const out=[]; const low=String(txt||'').toLowerCase();
+    for(const [w,n] of Object.entries(wordNums))if(new RegExp(`\\b${w}\\b`,'i').test(low))out.push(n);
+    for(const m of low.matchAll(/(^|[^£\d])(\d{1,2})(?![\d.])/g)){const n=Number(m[2]); if(n>=2&&n<=31)out.push(n);}
+    return [...new Set(out)];
+  };
+  const derivedMoney=new Set();
+  const trustedMoney=()=>new Set([...directMoney,...derivedMoney]);
+  const approx=(a,b)=>Number.isFinite(a)&&Number.isFinite(b)&&Math.abs(a-b)<=Math.max(0.011,Math.abs(b)*0.001);
+  for(const token of materialMoney){
+    if(directMoney.has(token))continue;
+    const pos=packageText.toLowerCase().indexOf(token);
+    if(pos<0)continue;
+    const before=packageText.slice(Math.max(0,pos-220),pos);
+    const after=packageText.slice(pos+token.length,pos+token.length+100);
+    const around=`${before} ${after}`;
+    const target=moneyValue(token);
+    const factors=multipliersIn(around);
+    let derived=false;
+    for(const prior of trustedMoney()){
+      const ppos=before.toLowerCase().lastIndexOf(prior);
+      if(ppos<0)continue;
+      const base=moneyValue(prior);
+      for(const n of factors){
+        const product=base*n;
+        if(approx(product,target)){derived=true;break;}
+        const threshold=/\b(?:more than|over|at least|above)\s*$/i.test(before.slice(-24));
+        if(threshold&&Number.isInteger(target)&&product>target&&product<=target*1.5){derived=true;break;}
+      }
+      if(derived)break;
+    }
+    // v1.17.20 — keep the legacy synchronous path numerically identical to the
+    // production background path for transparent totals/ranges/differences.
+    if(!derived&&/\b(?:plus|total|combined|comes? to|adds? up to|including)\b/i.test(around)){
+      const operandTokens=[...new Set([...trustedMoney(),...evidenceMoney])];
+      const operandVals=operandTokens.map(prior=>moneyValue(prior)).filter(Number.isFinite);
+      for(let a=0;a<operandVals.length&&!derived;a++)for(let b=a+1;b<operandVals.length;b++)if(approx(operandVals[a]+operandVals[b],target)){derived=true;break;}
+    }
+    if(!derived&&/\b(?:difference|more than|less than|cheaper than|dearer than|higher than|lower than|only\s+£?\d+(?:\.\d+)?\s+more|only\s+£?\d+(?:\.\d+)?\s+less)\b/i.test(around)){
+      const operandTokens=[...new Set([...trustedMoney(),...evidenceMoney])];
+      const operandVals=operandTokens.map(prior=>moneyValue(prior)).filter(Number.isFinite);
+      for(let a=0;a<operandVals.length&&!derived;a++)for(let b=a+1;b<operandVals.length;b++)if(approx(Math.abs(operandVals[a]-operandVals[b]),target)){derived=true;break;}
+    }
+    if(derived)derivedMoney.add(token);
+  }
+  const supportedMoney=new Set([...directMoney,...derivedMoney]);
+  // Model QA sometimes flags a transparent arithmetic total even though every input is sourced.
+  // Remove only that narrow traceability edit; all other editorial edits remain intact.
+  for(let i=edits.length-1;i>=0;i--){
+    const e=edits[i];
+    const mentioned=extractMoneyTokens(String(e.original||''));
+    const traceOnly=/traceable|matching source|material figure/i.test(`${e.reason||''} ${e.replacement||''}`);
+    if(traceOnly&&mentioned.length&&mentioned.every(x=>supportedMoney.has(x)))edits.splice(i,1);
+  }
+  const unsupportedMoney=materialMoney.filter(x=>!supportedMoney.has(x));
+  const roundedEvidenceRepair=new Map();
+  const evidenceMoney=Array.isArray(traceability.evidenceMoney)?traceability.evidenceMoney:[];
+  for(const token of unsupportedMoney){
+    const target=moneyValue(token);
+    if(!Number.isFinite(target)||!Number.isInteger(target))continue;
+    let best=null;
+    for(const ev of evidenceMoney){
+      const exact=moneyValue(ev);
+      if(!Number.isFinite(exact)||Number.isInteger(exact))continue;
+      const delta=Math.abs(exact-target);
+      if(Math.round(exact)!==target||delta>0.11)continue;
+      if(!best||delta<best.delta)best={token:ev,exact,delta};
+    }
+    if(!best)continue;
+    const pos=packageText.toLowerCase().indexOf(token);
+    const before=pos>=0?packageText.slice(Math.max(0,pos-45),pos):'';
+    const after=pos>=0?packageText.slice(pos+token.length,pos+token.length+30):'';
+    const approximate=/\b(?:about|around|roughly|approximately|approx\.?|nearly|circa|just under|just over)\b/i.test(`${before} ${after}`);
+    if(approximate)supportedMoney.add(token);
+    else roundedEvidenceRepair.set(token,best.token);
+  }
+  const stillUnsupported=materialMoney.filter(x=>!supportedMoney.has(x));
+  const roundedEdits=stillUnsupported.filter(x=>roundedEvidenceRepair.has(x));
+  for(const token of roundedEdits.slice(0,3)){
+    const exact=roundedEvidenceRepair.get(token);
+    addEdit(token,exact,`Rounded money figure ${token} is close to approved evidence but is presented as an exact amount. Use the exact research-supported figure ${exact}, or explicitly label the rounded amount as approximate.`);
+  }
+  const genericUnsupported=stillUnsupported.filter(x=>!roundedEvidenceRepair.has(x));
+  if(genericUnsupported.length){
+    const shown=genericUnsupported.slice(0,2).join(' / ');
     addEdit(shown,'Attach a matching source in SOURCES / INTERNAL QA or remove/qualify the figure',`Material figure ${shown} is used in the package but is not traceable in the visible source support notes.`);
   }
 
@@ -1561,12 +1998,13 @@ function editorialReadiness(result,publishGate,lockDecision,sources=[],fields={}
 
   if(status==='READY'&&edits.length)status='MINOR EDIT';
   if(status==='MINOR EDIT'&&!edits.length)status='READY';
+  const publicationCheckNeeded=edits.length>0||status==='MINOR EDIT';
   if(status==='REWORK'||status==='BLOCKED')grade='';
   const rationaleBase=String(raw.rationale||'').trim();
   const rationale=status==='MINOR EDIT'&&edits.length
     ?`${rationaleBase?`${rationaleBase} `:''}${edits.length} small publication check${edits.length===1?'':'s'} flagged below.`.trim()
     :rationaleBase;
-  return {status,grade,rationale,suggested_edits:status==='MINOR EDIT'?edits:[]};
+  return {status,grade,rationale,suggested_edits:status==='MINOR EDIT'?edits:[],publication_check_needed:publicationCheckNeeded};
 }
 
 function packageBlock(result,sources,model,contentType='master'){
@@ -1586,7 +2024,7 @@ function packageBlock(result,sources,model,contentType='master'){
     letterman_status:'Ready for Letterman',letterman_article_id:'',published_url:'',newsletter_queue_status:'Not queued',sync_status:'Manual',
     evidence_summary:String(result.evidence_summary||'').trim(),
     editorial_readiness:(result.editorial_readiness&&typeof result.editorial_readiness==='object')?result.editorial_readiness:{status:'READY',grade:'B',rationale:'',suggested_edits:[]},
-    sources
+    ...reviewedPackageFields(result),sources
   };
   return `MASTER ARTICLE PACKAGE v1\n${JSON.stringify(payload,null,2)}\nEND MASTER ARTICLE PACKAGE`;
 }
@@ -1614,7 +2052,7 @@ export default async(request)=>{
     if(!rawRecord)return json(404,{ok:false,error:'The selected section could not be found in Airtable.'});
     const record=cleanRecord(rawRecord);
     log('airtable_lookup_completed',{recordId:record.id,title:String(record.fields?.['Section Title']||'')});
-    const fields={...(record.fields||{}),__publicationName:String(data.publicationName||'').trim()};
+    const fields={...(record.fields||{}),__sectionId:record.id,__publicationName:String(data.publicationName||'').trim(),__factoryArticleMode:String(data.articleMode||'').trim()};
     const noteClass=/^ARTICLE LENGTH CLASS:\s*SHORT\s*$/mi.test(String(fields.Notes||''));
     const requested=String(data.contentType||'master').toLowerCase();
     const contentType=(requested==='feature'||requested==='short'||noteClass)?'short':'master';
@@ -1628,7 +2066,7 @@ export default async(request)=>{
     // Research checkpoints are reusable only when they were created by the current
     // research prompt version. Older checkpoints and legacy locked research packs may
     // contain source-selection behaviour that newer safety/geography gates are meant
-    // to replace, so they must trigger a fresh research pass instead of being silently reused.
+    // to replace, so they must trigger a fresh research pass instead of being reused.
     const reusableResearch=!data.forceResearch && checkpointCompatible(savedResearch,fields,cls,key,record.id)
       ? savedResearch
       : null;
@@ -1706,7 +2144,7 @@ export default async(request)=>{
         await saveTrace();
         log('research_checkpoint_reused',{sourceCount:Array.isArray(research.sources)?research.sources.length:0});
       }else{
-        researchModel='FAST-EVIDENCE-RSS-v1';
+        researchModel=researchStrategy(fields,cls).route==='MULTI_CANDIDATE'?'LOCAL-FIRST-PARTY-DISCOVERY-v2':'FAST-EVIDENCE-RSS-v1';
         traceLine('Evidence collector','DONE',researchModel);
         await saveTrace();
         log('research_started',{productionClass:cls,model:researchModel});
@@ -1726,11 +2164,11 @@ export default async(request)=>{
         if(research.open_question_verified && research.research_status==='Sufficient'){
           gate={pass:true,reasons:[]};
         }
-        // v3.21.5: Step 3 is the FAST RESEARCH LANE. Do not hold the whole issue
-        // open while one article runs an expensive model/web recovery pass. Save the
-        // fast evidence pack and its honest claim-strength outcome first. Any item that
-        // is still insufficient can be deep-researched/replaced as an exception later.
-        if(mode!=='research' && (research.research_status!=='Sufficient'||!gate.pass)){
+        // v3.35.0 SURGERY: Step 3 owns research quality. A fast RSS pass is only
+        // discovery; when it is insufficient, the SAME Step 3 request must run targeted
+        // web recovery before deciding that the candidate is an evidence exception.
+        // This prevents good approved candidates being destroyed by a deliberately shallow lane.
+        if(research.research_status!=='Sufficient'||!gate.pass){
           traceLine('Targeted research recovery','START','fast pass insufficient');
           await saveTrace();
           log('research_recovery_started',{sourceCount:research.sources?.length||0,missing:research.missing_evidence?.length||0});
@@ -2006,18 +2444,31 @@ export default async(request)=>{
     const gate=evidenceGate(fields,cls,research);
     const lockDecision=researchLockDecision(fields,research);
     const editorialOutcome=evidenceOutcome(cls,research,gate);
-    const qa=(result.qa_result==='Pass'&&publishGate.pass&&lockDecision.code!=='BLOCKED')?'Pass':'Fix Required';
-    const outcome=qa==='Pass'?{code:lockDecision.code,label:lockDecision.code==='VERIFIED_NOW'?'Verified now':lockDecision.code==='EDITORIAL'?'Editorial — source checked':'Attributed report',missing:[],future_tests:editorialOutcome.future_tests||[],optional_missing:editorialOutcome.optional_missing||[]}:editorialOutcome;
+    const baseQa=(result.qa_result==='Pass'&&publishGate.pass&&lockDecision.code!=='BLOCKED')?'Pass':'Fix Required';
+    let outcome=baseQa==='Pass'?{code:lockDecision.code,label:lockDecision.code==='VERIFIED_NOW'?'Verified now':lockDecision.code==='EDITORIAL'?'Editorial — source checked':'Attributed report',missing:[],future_tests:editorialOutcome.future_tests||[],optional_missing:editorialOutcome.optional_missing||[]}:editorialOutcome;
     if(outcome.code!=='COMPLETE'){
       result.exception=[String(result.exception||'').trim(),...(outcome.missing||[])].filter(Boolean).join(' ');
       result.evidence_summary=[String(result.evidence_summary||'').trim(),String(research.research_summary||'').trim(),outcome.missing?.length?`Missing required-now evidence: ${outcome.missing.join('; ')}`:''].filter(Boolean).join(' ');
     }
-    result.editorial_readiness=editorialReadiness(result,publishGate,lockDecision,sources,fields);
+    result.editorial_readiness=editorialReadiness(result,publishGate,lockDecision,sources,fields,research);
+    if(baseQa==='Pass'){
+    result=await reviewFactoryArticle({sectionId:record.id,fields,research,pkg:result,voice:writerVoiceProfile(fields),model:writerModel,
+      validateRevision:async candidate=>{
+        const check=writerPublishabilityGate(fields,candidate,research,contentType);
+        const ready=editorialReadiness({...candidate,editorial_readiness:{status:'READY',grade:result.editorial_readiness?.grade||'B'}},check,lockDecision,sources,fields,research);
+        if(!check.pass||ready.status!=='READY'||ready.publication_check_needed)throw new Error('Post-editorial factual/package QA failed: '+(check.reasons.join('; ')||ready.rationale));
+      }});
+    result.editorial_review_required=true;
+    result.editorial_readiness={...result.editorial_readiness,status:'READY',rationale:result.independent_editorial_review.reason,suggested_edits:[]};
+  }
+  const qa=generatedPackageState({fields,pkg:result,research,writerQaPass:baseQa==='Pass',publishGatePass:publishGate.pass,lockDecisionCode:lockDecision.code}).qaResult;
+    if(qa!=='Pass'&&baseQa==='Pass')outcome={...editorialOutcome,code:'PUBLICATION_CHECK_REQUIRED',label:result.editorial_readiness?.rationale||'Publication check required before Ready.'};
+    result.article_title=String(result.article_title||value(fields,'Section Title')||'').trim();
     const priorNotes=removeWriterCheckpoints(originalNotes).replace(/\n?MASTER ARTICLE PACKAGE v1[\s\S]*?END MASTER ARTICLE PACKAGE\s*/g,'').replace(/\n?PRODUCTION SERVICE v[\d.]+[\s\S]*$/,'').trim();
     const block=packageBlock(result,sources,response._model_used,contentType);
     const serviceNotes=[block,'',`PRODUCTION SERVICE v3.9.0`,`Run ID: ${runId}`,`Stage: GENERATE`,`Writer research: Disabled — locked Research Pack only`,`Class: ${cls}`,`Outcome: ${outcome.code}`,`Research recovery: ${research?.recovery_used?'Used':'Not needed'}`,`Evidence: ${String(result.evidence_summary||'').trim()||String(research?.research_summary||'').trim()||'No summary returned.'}`,`Missing evidence: ${outcome.missing?.length?outcome.missing.join('; '):'None'}`,`Exception: ${qa==='Pass'?'None':String(result.exception||outcome.label)}`].join('\n');
     const update={
-      'Section Title':titleCaseAllWords(result.article_title||value(fields,'Section Title')),
+      'Section Title':String(value(fields,'Section Title')||result.article_title||'').trim(),
       'Section Final Copy':String(result.article_body||'').trim(),
       'CTA Text':String(result.cta_text||value(fields,'CTA Text')||'').trim(),
       'Source / Reference Link 1':sources[0]?.url||value(fields,'Source / Reference Link 1')||'',
@@ -2071,6 +2522,8 @@ export default async(request)=>{
   }
 };
 
+
+export {researchStrategy,requiredAuthorityCount,contractRequiresMultipleAuthorityEvidence,contractRequiresRelativeLocationEvidence,relativeLocationIntentPhrase,authorityIntentPhrase,authoritySearchTerms,authorityResultCandidate,contractRequiresMultipleFirstPartyExamples,recommendationIntentPhrase,recommendationSearchTerms,recommendationCandidateSearchTerms,firstPartyCandidateResult,firstPartyCandidateScore,candidateNameFromResult};
 
 // Step 3 fast research runs synchronously so the browser receives a real terminal
 // response/error instead of an opaque 202 background acknowledgement. The fast lane

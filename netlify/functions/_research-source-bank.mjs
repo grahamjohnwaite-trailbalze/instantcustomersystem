@@ -44,6 +44,7 @@ export const RESEARCH_SOURCE_BANK = {
   food: [
     {name:'MICHELIN Guide',domain:'guide.michelin.com',role:'RADAR',best_for:'named restaurants and current recognition'},
     {name:'OpenTable',domain:'opentable.co.uk',role:'RADAR',best_for:'named restaurants, booking and current venue discovery'},
+    {name:'Tripadvisor UK',domain:'tripadvisor.co.uk',role:'RADAR',best_for:'current venue discovery and traceable review patterns'},
     {name:'Visit Cambridge Food & Drink',domain:'visitcambridge.org',role:'LOCAL',best_for:'Cambridge and Cambridgeshire food and drink discovery'}
   ],
   events: [

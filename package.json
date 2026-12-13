@@ -1,6 +1,16 @@
 {
-  "name": "ics",
-  "version": "3.22.1",
-  "private": true,
-  "scripts": {}
+  "name": "factory-v1.19.36-dev",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@netlify/blobs": "^11.1.12"
+  }
 }

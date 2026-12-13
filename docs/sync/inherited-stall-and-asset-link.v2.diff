@@ -1,0 +1,67 @@
+--- factory-patches/orig/research-section-background.mjs	2026-12-11 17:44:44.839076000 +0000
++++ factory-patches/patched/research-section-background.mjs	2026-12-11 18:03:12.233463100 +0000
+@@ -2299,13 +2299,16 @@
+   if(!rawRecord){const e=new Error('The selected section could not be found in Airtable.');e.status=404;throw e}
+   const record=cleanRecord(rawRecord);
+   const fields={...(record.fields||{}),__sectionId:record.id,__publicationName:String(publicationName||'').trim(),__factoryArticleMode:String(articleMode||'').trim()};
+-  const cls=productionClass(fields);
++  let cls=productionClass(fields);
+   const notes=String(value(fields,'Notes')||'');
+   const approved=approvedResearchCheckpoint({id:record.id,fields});
+   if(cls!=='A — Question Only'&&!approved){const e=new Error('Checkpoint finalizer requires centrally approved research.');e.status=409;throw e}
+   const research=cls==='A — Question Only'?{research_status:'Sufficient',research_summary:'Question-only article; no research required.',sources:[],missing_evidence:[],contract_validation:{sufficient:true}}:approved.research;
+-  const key=briefKey(fields,cls);
+   const savedWriter=latestCheckpoint(notes,'writer');
++  // Use the class the writer actually ran under (recorded in the saved checkpoint key), not a fresh keyword guess. Only B and C are interchangeable here: A (question only) is never taken from a checkpoint, research approval above is unchanged, and title, question and research key must still match exactly.
++  const savedClass=String(savedWriter?.brief_key||'').split(' | ')[0];
++  if(cls!=='A — Question Only'&&(savedClass==='B — Light Proof'||savedClass==='C — Evidence Heavy'))cls=savedClass;
++  const key=briefKey(fields,cls);
+   const activeResearchKey=researchKey(research)+' | writer:'+WRITER_PROMPT_VERSION;
+   if(!savedWriter||savedWriter.brief_key!==key||savedWriter.research_key!==activeResearchKey||!String(savedWriter.raw_output||'').trim()){
+     const e=new Error('No compatible saved writer checkpoint is available for this Article Contract and Research Pack.');e.status=409;throw e
+--- factory-patches/orig/sections.mjs	2026-12-11 17:44:44.984733200 +0000
++++ factory-patches/patched/sections.mjs	2026-12-11 17:45:04.373542200 +0000
+@@ -1,4 +1,4 @@
+ import {TABLES,airtableRequest,cleanRecord,json,listAll,pick,publicError,readJson} from './_airtable.mjs';
+ import {reconcileSectionForFactory} from './_article-state-core.mjs';
+-const FIELDS=['Issues','Section Title','Section Type','Section Status','Section Order','Reader Hook','Local Proof Needed','Core Reader Question','Universal Reader Problem','Primary Hot Button','Supporting Hot Button 1','Supporting Hot Button 2','Reader Type','Decision Constraint','Emotional Outcome','Reader Value','Evidence Required','Evidence Checked Date','Evidence Status','Source / Reference Link 1','Primary Next Action','Action Destination URL','Social Question Shape','Archive Similarity Status','Archive Similarity Note','Freshness Reason','Reuse / Localisation Potential','Commercial Lane','Commercial Pathway','CTA Type','CTA Text','Section Final Copy','Section QA Result','Sponsor / Partner','Include in Issue?','Issue Position','Notes'];
++const FIELDS=['Issues','Section Title','Section Type','Section Status','Section Order','Reader Hook','Local Proof Needed','Core Reader Question','Universal Reader Problem','Primary Hot Button','Supporting Hot Button 1','Supporting Hot Button 2','Reader Type','Decision Constraint','Emotional Outcome','Reader Value','Evidence Required','Evidence Checked Date','Evidence Status','Source / Reference Link 1','Primary Next Action','Action Destination URL','Social Question Shape','Archive Similarity Status','Archive Similarity Note','Freshness Reason','Reuse / Localisation Potential','Commercial Lane','Commercial Pathway','CTA Type','CTA Text','Section Final Copy','Section QA Result','Sponsor / Partner','Include in Issue?','Issue Position','Notes','Content Asset'];
+ export default async(request)=>{try{const method=request.method.toUpperCase();const url=new URL(request.url);if(method==='GET'){const issueId=url.searchParams.get('issueId');const publicationId=url.searchParams.get('publicationId');if(!issueId&&!publicationId)return json(400,{ok:false,error:'issueId or publicationId is required.'});let allowedIssueIds=null;if(publicationId){const issues=(await listAll(TABLES.issues)).map(cleanRecord);allowedIssueIds=new Set(issues.filter(({fields})=>(fields.Publication||[]).includes(publicationId)).map(x=>x.id))}const records=(await listAll(TABLES.sections)).map(cleanRecord).map(reconcileSectionForFactory).filter(({fields})=>{const links=fields.Issues||[];if(issueId)return links.includes(issueId);return links.some(id=>allowedIssueIds.has(id))}).sort((a,b)=>Number(a.fields['Section Order']||999)-Number(b.fields['Section Order']||999));return json(200,{ok:true,records,count:records.length})}const data=await readJson(request);if(method==='POST'){const fields=pick(data.fields,FIELDS);if(!fields.Issues?.length)return json(400,{ok:false,error:'Issue link is required.'});const result=await airtableRequest(TABLES.sections,{method:'POST',body:{fields,typecast:true},});return json(201,{ok:true,record:cleanRecord(result)})}if(method==='PATCH'){if(!data.id)return json(400,{ok:false,error:'Section id is required.'});const result=await airtableRequest(TABLES.sections,{method:'PATCH',body:{records:[{id:data.id,fields:pick(data.fields,FIELDS)}],typecast:true}});return json(200,{ok:true,record:cleanRecord(result.records[0])})}return json(405,{ok:false,error:'Method not allowed'})}catch(error){return publicError(error,'sections')}};
+--- factory-patches/orig/article-bank-reuse.mjs	2026-12-11 17:44:45.144604300 +0000
++++ factory-patches/patched/article-bank-reuse.mjs	2026-12-11 18:04:18.213628200 +0000
+@@ -21,7 +21,8 @@
+   const linked=arr(section.fields?.['Content Asset']);
+   for(const id of linked){
+     const a=assets.find(x=>x.id===id&&isReadyAsset(x));
+-    if(a)return {asset:a,reason:'explicitly linked READY asset'};
++    // Reuse stays inside the publication that owns the asset (network reuse needs its own decision).
++    if(a&&(!publicationIds.length||arr(a.fields?.Publication).some(p=>publicationIds.includes(p))))return {asset:a,reason:'explicitly linked READY asset'};
+   }
+   // Automatic fuzzy headline reuse is disabled. Article Bank reuse must be explicit
+   // until bank records carry the same immutable Article Contract fields as Issue Sections.
+@@ -34,6 +35,8 @@
+     const {sectionId}=await request.json().catch(()=>({}));if(!sectionId)return json(400,{ok:false,error:'sectionId is required.'});
+     const sections=await listAll(TABLES.sections,{filterByFormula:`RECORD_ID()='${sectionId.replace(/'/g,"\'")}'`});
+     const section=sections.map(cleanRecord).find(x=>x.id===sectionId);if(!section)return json(404,{ok:false,error:'Issue article was not found.'});
++    // Reuse never overwrites copy: the section must be empty.
++    if(String(section.fields?.['Section Final Copy']||'').trim())return json(409,{ok:false,error:'This section already has final copy; reuse never overwrites an existing article.'});
+     const issueId=arr(section.fields?.Issues)[0];
+     const issues=issueId?await listAll(TABLES.issues,{filterByFormula:`RECORD_ID()='${issueId.replace(/'/g,"\'")}'`}):[];
+     const issue=issues.map(cleanRecord).find(x=>x.id===issueId);const publicationIds=arr(issue?.fields?.Publication);
+@@ -41,11 +44,14 @@
+     if(linkedIds.length){assets=(await Promise.all(linkedIds.map(id=>listAll(ASSETS,{filterByFormula:`RECORD_ID()='${id.replace(/'/g,"\'")}'`})))).flat()}
+     if(!assets.map(x=>x.id).some(id=>linkedIds.includes(id)&&isReadyAsset(cleanRecord(assets.find(a=>a.id===id))))){assets=await listAll(ASSETS)}
+     const found=findMatch(section,assets.map(cleanRecord),publicationIds);if(!found.asset)return json(200,{ok:true,reused:false,reason:found.reason});
+-    const a=found.asset,f=a.fields||{},p=packageFromAsset(a);const existing=String(section.fields?.Notes||'');
++    const a=found.asset,f=a.fields||{};
++    const bankedOn=String(f['Created Date']||'').slice(0,10);const ageDays=bankedOn?Math.floor((Date.now()-Date.parse(bankedOn))/86400000):NaN;
++    if(!(ageDays>=0&&ageDays<=60))return json(200,{ok:true,reused:false,reason:`asset banked ${bankedOn||'(no date)'}: outside the 60-day source refresh window, so it needs a source refresh before reuse`});
++    const p=packageFromAsset(a);const existing=String(section.fields?.Notes||'');
+     const marker=`FACTORY ARTICLE BANK REUSE v1\nAsset ID: ${a.id}\nMatch: ${found.reason}\nReused: ${new Date().toISOString()}\nEND FACTORY ARTICLE BANK REUSE`;
+     const pack=`MASTER ARTICLE PACKAGE v1\n${JSON.stringify(p,null,2)}\nEND MASTER ARTICLE PACKAGE`;
+     const notes=[existing,marker,pack].filter(Boolean).join('\n\n');
+-    const body={fields:{'Content Asset':[a.id],'Section Final Copy':f.Article||'','Section Status':'Ready','Section QA Result':'Pass','Evidence Status':'Verified','Evidence Checked Date':new Date().toISOString().slice(0,10),'Source / Reference Link 1':(String(f.Sources||'').match(/https?:\/\/\S+/)||[])[0]||undefined,'Notes':notes},typecast:true};
++    const body={fields:{'Content Asset':[a.id],'Section Final Copy':f.Article||'','Section Status':'Ready','Section QA Result':'Pass','Evidence Status':'Verified','Evidence Checked Date':bankedOn,'Source / Reference Link 1':(String(f.Sources||'').match(/https?:\/\/\S+/)||[])[0]||undefined,'Notes':notes},typecast:true};
+     // Remove undefined Airtable fields rather than blanking them.
+     Object.keys(body.fields).forEach(k=>body.fields[k]===undefined&&delete body.fields[k]);
+     const updated=await airtableRequest(TABLES.sections,{method:'PATCH',body:{records:[{id:sectionId,fields:body.fields}],typecast:true}});

@@ -1,12 +1,15 @@
+# Branch sync/production-6b1d47f1-2026-12-13: mirrors the source of production deploy 6b1d47f14db254e4ba9ae239.
+# AUTO-DEPLOY GUARD: `ignore = "exit 0"` makes Netlify skip every build from this file (production, branch deploy, preview).
+# Production is deployed with the Netlify CLI (netlify deploy --dir public --functions netlify/functions), not from Git.
+# Bob: remove the `ignore` line only when you deliberately want Git builds to deploy this tree.
 [build]
   base = "/"
-  publish = "."
+  publish = "public"
   functions = "netlify/functions"
+  ignore = "exit 0"
 
 [functions]
   directory = "netlify/functions"
   node_bundler = "esbuild"
-[[redirects]]
-  from = "/ics"
-  to = "/app/"
-  status = 302
+# No [[redirects]]: production serves /factory and /engine through Netlify pretty URLs (factory.html, engine.html). The older
+# ICS redirects (/ics, /app, /cms) are NOT live (they return 404 today), so none are declared here.

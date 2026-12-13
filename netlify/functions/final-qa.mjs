@@ -1,4 +1,6 @@
-import {createResponse,outputText,parseJsonText} from './_openai.mjs';
+import {createResponse,outputText,parseJsonText,listAccessibleModels} from './_openai.mjs';
+import {deterministicComponentQualityAssessment} from './_editorial-quality.mjs';
+import {authoritativeRoleCounts,deterministicNewsletterIntegrityFindings,sanitizeModelFindings} from './_newsletter-qa-integrity-core.mjs';
 
 const json=(status,body)=>new Response(JSON.stringify(body),{
   status,
@@ -12,77 +14,124 @@ export default async(request)=>{
     const blocks=Array.isArray(data.blocks)?data.blocks:[];
     if(!blocks.length)return json(400,{ok:false,error:'blocks are required.'});
 
-    const compact=blocks.map(b=>({
-      order:b.order,uid:b.uid,kind:b.kind,type:b.type,title:b.title,purpose:b.purpose,
-      content:String(b.content||''),partner:b.partner,cta:b.cta,button:b.button,url:b.url,articleMeta:b.articleMeta||null
-    }));
+    // Keep the whole-issue check inside the hosting response window. Final QA is an
+    // editorial comparison pass, not a second full article review, so it needs enough
+    // text to identify angle/voice/repetition without resending every long article in full.
+    const clip=(value,limit)=>{const text=String(value||'').trim();return text.length<=limit?text:`${text.slice(0,Math.max(0,limit-180))}\n…[middle omitted for whole-issue QA]…\n${text.slice(-160)}`};
+    const compact=blocks.map(b=>{
+      const isArticle=String(b.kind||'').toLowerCase()==='article'||!!b.articleMeta;
+      const meta=b.articleMeta&&typeof b.articleMeta==='object'?b.articleMeta:null;
+      return {
+        order:b.order,uid:b.uid,kind:b.kind,type:b.type,title:clip(b.title,220),purpose:clip(b.purpose,260),
+        content:clip(b.content,isArticle?760:620),partner:clip(b.partner,160),cta:clip(b.cta,180),button:clip(b.button,180),url:b.url,
+        articleMeta:meta?{
+          title:clip(meta.title||meta.articleTitle,180),subhead:clip(meta.subhead,220),newsletterHeadline:clip(meta.newsletterHeadline,180),cta:clip(meta.cta,140)
+        }:null
+      };
+    });
+
+    const deterministicQuality=[];
+    // v1.19.26: deterministic quality uses full block text; clipping is model-prompt transport only.
+    for(const b of blocks){
+      const isSupporting=String(b.kind||'').toLowerCase()!=='article' && !b.articleMeta;
+      if(!isSupporting)continue;
+      const q=deterministicComponentQualityAssessment({title:b.title,content:b.content});
+      if(!q.pass){
+        deterministicQuality.push({severity:'FIX',code:'COMPONENT_NOT_WORTH_READING',message:`${b.title||'Supporting component'} needs a stronger reader payoff: ${q.reasons.join(' ')}`,blocks:[b.uid].filter(Boolean),safeFix:true});
+      }
+      const readerText=[b.title,b.content,b.cta,b.button].filter(Boolean).join(' ');
+      if(/verification placeholder|verify (?:on|the|before|with)|exact prices?\/terms? not stated|price (?:was|is) not stated|from Article \d+|source we used|proof (?:needed|missing)|\bTBC\b|\bTODO\b/i.test(readerText)){
+        deterministicQuality.push({severity:'FIX',code:'UNRESOLVED_VERIFICATION_NOTE',message:`${b.title||'Supporting component'} contains an unresolved verification/source-gap note that must not reach readers.`,blocks:[b.uid].filter(Boolean),safeFix:true});
+      }
+      if(/^(?:feature partner|sponsor \/ expert block|partner activation|commercial slot)$/i.test(String(b.cta||b.button||'').trim())){
+        deterministicQuality.push({severity:'FIX',code:'INTERNAL_CTA_LABEL',message:`${b.title||'Supporting component'} exposes an internal commercial label as its reader CTA. Replace it with a genuine reader action or no CTA.`,blocks:[b.uid].filter(Boolean),safeFix:true});
+      }
+    }
 
     const profile=data.profile&&typeof data.profile==='object'?data.profile:{};
     const sectionRange=Array.isArray(profile.targetSections)?profile.targetSections:[12,30];
     const masterRange=Array.isArray(profile.targetMasters)?profile.targetMasters:[5,10];
     const profileName=profile.name||'Local publication';
     const voice=profile.voice||'Research deeply, write simply, sound like normal people talk. Specific local proof with publication-appropriate flavour.';
+    const roleCounts=authoritativeRoleCounts(compact);
+    // Deterministic overlap checks must use the full reader-facing blocks. The clipped copy below is only for the model prompt.
+    // Clipping can remove the exact evidence that proves a support block repeats a Master, so it must never weaken machine blockers.
+    const deterministicIntegrity=deterministicNewsletterIntegrityFindings(blocks,{targetSections:sectionRange,targetMasters:masterRange});
 
-    const prompt=`You are the final whole-issue editorial QA editor for a UK local newsletter.
+    const prompt=`You are the final whole-issue editorial QA editor for a UK local newsletter. This is a FAST editorial comparison pass, not a fresh fact-check and not a rewrite.
 
 PUBLICATION: ${data.publication||''}
-PUBLICATION FAMILY / PROFILE: ${profileName}
-NORMAL SECTION RANGE FOR THIS PROFILE: ${sectionRange[0]}-${sectionRange[1]}
-NORMAL MASTER ARTICLE RANGE FOR THIS PROFILE: ${masterRange[0]}-${masterRange[1]}
-VOICE PROFILE: ${voice}
+PROFILE: ${profileName}
+NORMAL SECTION RANGE: ${sectionRange[0]}-${sectionRange[1]}
+NORMAL MASTER RANGE: ${masterRange[0]}-${masterRange[1]}
+AUTHORITATIVE ROLE COUNTS: ${roleCounts.masters} Master Articles · ${roleCounts.supporting} supporting components · ${roleCounts.total} reader-facing blocks.
+ROLE AUTHORITY: kind=article/articleMeta means Master Article. Every other block is a supporting component. Never infer a role from order, length, title or tone. Never report a different Master count from the authoritative count above.
+VOICE: ${voice}
 ISSUE PROMISE: ${data.issuePromise||''}
 
-Review the complete running order below. Detect ONLY meaningful issue-level problems that a deterministic checker may miss:
-- semantically repeated questions/angles even when wording differs;
-- a supporting component that gives away or repeats a nearby Master Article;
-- FEATURE DISTINCTIVENESS: a Feature Article that substantially repeats, shortens or uses essentially the same evidence/question as a Master Article is a hard publishing defect. Report FIX code FEATURE_DISTINCTIVENESS. Features are permanent indexed assets and must add a genuinely different reader job;
-- excessive concentration on one theme;
-- repeated partner exposure that feels editorially excessive (warning only);
-- if a paid partner already has a Master Article in the issue, its Partner Presence must complement it with a distinct action/service/insight rather than summarise the article;
-- internal commercial/editorial notes leaking into reader-facing copy;
-- weak issue rhythm or several heavy sections together;
-- issue architecture outside THIS PUBLICATION PROFILE'S stated section and Master ranges above; treat those ranges as normal ranges, not quotas. Never substitute Spotlight targets for another publication family;
-- commercial opportunity should be visible across strong articles/components where natural: authority/expert routes, feature/activation routes, sponsored resources, niche-brand/list-building pathways or other sellable reader-value opportunities. Do NOT require an arbitrary sponsor count and do NOT penalise a strong editorial item merely because it has no obvious commercial route;
-- too many oversized/catch-all Master Articles where several distinct reader questions appear to have been crammed into one piece;
-- generic supporting copy that does not earn its place;
-- READER DELIGHT FAILURE: supporting components are not filler. Warn when several blocks fail to entertain, surprise, help, tempt, amuse or reward the reader, or when they repeatedly restate the issue theme without adding a new fact, laugh, useful action, vivid local example, discovery or genuinely interesting choice;
-- VALUE-BEFORE-ASK FAILURE: warn when the issue repeatedly asks readers to comment, vote, nominate, reply or share before giving them something worth their time. Reader allegiance is earned; engagement prompts should follow value rather than substitute for it;
-- SHAREABILITY / HABIT FAILURE: warn when support feels interchangeable, dutiful or brochure-like instead of giving readers lines, discoveries, jokes, opinions, mini-wins or local details they might naturally mention to someone else;
-- duplicated CTAs/social prompts;
-- a flat, over-safe, review-template or overly polished issue voice. The universal standard is normal spoken UK English: explain, do not perform expertise. Judge family flavour against the ACTIVE VOICE PROFILE above; never refer to Spotlight unless the active profile is actually Spotlight;
-- repeated desk-review constructions such as “our verdict”, “our view”, “strong option”, “worth considering”, “the evidence suggests”, “on balance”, or several paragraphs that sound like formal assessment rather than a human recommendation/explanation;
-- localisation failure: reader-facing copy that claims to be local but could be moved to another county/town by changing only the place name, when the subject reasonably allows named local proof;
-- for Master Articles, compare the reader-facing title/body with articleMeta (article title, subhead, SEO title/description, slug, newsletter headline and CTA). If those fields clearly describe a DIFFERENT venue, business, development, person or story, report FIX with code ENTITY_IDENTITY_MISMATCH. This is a hard publishing defect, not an editorial preference. Do not use fuzzy similarity: only flag an obvious contradictory identity;
-- publication-family leakage: if reader-facing copy names a different Trail Blaze family (for example “Tell Spotlight” inside Taste Trail), report FIX with code WRONG_FAMILY_LANGUAGE.
+Check only meaningful whole-issue problems visible from the supplied running order:
+- semantic repetition/overlap between Master Articles and supporting components;
+- a supporting block that merely restates a nearby Master or adds no new discovery/action/payoff;
+- Feature Article duplication of a Master (hard FIX code FEATURE_DISTINCTIVENESS);
+- obvious internal/editorial/commercial labels leaking into reader-facing copy;
+- obvious entity identity conflict between a Master and its articleMeta (hard FIX code ENTITY_IDENTITY_MISMATCH);
+- wrong Trail Blaze family language (hard FIX code WRONG_FAMILY_LANGUAGE);
+- supporting copy that plainly does not earn its place (hard FIX code COMPONENT_NOT_WORTH_READING, safeFix true);
+- repeated engagement asks, venue overexposure, theme concentration, flat rhythm or near-identical reader jobs (WARNING);
+- repeated polished/template constructions or AI-ish voice across the issue (WARNING);
+- weak localisation when a local subject reasonably allows named proof (WARNING);
+- architecture outside the ACTIVE PROFILE ranges above (WARNING unless reader-facing copy is actually broken).
 
-IMPORTANT PROFILE RULE:
-Treat the supplied publication profile, section range, Master range, voice profile and issue promise as authoritative for this QA run. Do not invent a different family identity or report the promise as blank when ISSUE PROMISE above is populated.
-
-IMPORTANT SOURCE RULE:
-Information supplied directly by a named featured partner or organisation is valid first-party information. Do NOT flag it merely because it lacks independent public-web corroboration. You may warn only when attribution/qualification is needed or the copy overstates what the supplied information supports.
-
-Never recommend removing a paid partner automatically. Never rewrite or fact-check Master Articles here. A localisation warning is editorial only unless a supporting block is plainly generic and can be safely reframed as a local reader-input prompt.
+Rules:
+- Do not fact-check Master Articles here and do not demand web citations.
+- Direct first-party partner information is allowed when attributed.
+- Do not invent Spotlight rules for another profile.
+- Do not flag an excerpt as truncated unless the supplied reader-facing content visibly ends mid-word/mid-sentence.
+- Editorial judgement in this model pass is advisory. Return WARNING for repetition, overlap, voice, balance, rhythm, prompts, concentration and component usefulness. Machine hard blockers are enforced separately by deterministic checks.
+- safeFix=true only when every affected block is a supporting component that can be regenerated without changing a Master, factual commitment, named partner or commercial commitment.
+- Be concise. Return at most 8 findings. Prefer one finding per real problem; do not restate the same issue several ways.
+- Decide from the supplied summaries quickly. Do not reason through each block line-by-line and do not rewrite copy.
 
 Return strict JSON only:
-{"findings":[{"severity":"FIX|WARNING|PASS","code":"SHORT_CODE","message":"specific concise finding","blocks":["uid"],"safeFix":true|false}]}
+{"findings":[{"severity":"FIX|WARNING","code":"SHORT_CODE","message":"specific concise finding","blocks":["uid"],"safeFix":true|false}]}
+If nothing meaningful is wrong return {"findings":[]}.
 
-Use FIX only for clear publication problems. Use WARNING for editorial judgement. safeFix may be true only for supporting/partner-copy rewrites, never for Master Articles, partner removal, factual changes or commercial commitments.
-Also check for over-polished/AI-ish language across the whole issue. An article can be factually excellent and still deserve a VOICE warning if a normal person would not naturally say it that way. Judge it against ordinary spoken UK English, not literary copy. Do not ban normal words used once, but warn when words or constructions such as useful, practical, straightforward, meaningful, valuable, importantly, helpful, navigate, whether, matters, key, crucial, “The question is…”, “That matters because…”, or similar polished patterns are repeated enough to make the issue sound machine-written. Prefer everyday spoken UK English and specificity over adjectives.
-
-Do not report a Master Article as truncated merely because a preview, excerpt or context field is shortened. Only flag incomplete copy when the actual supplied reader-facing content visibly ends mid-word, mid-sentence or with a clear missing continuation. A complete concluding sentence is not truncation.
-
-Internal/commercial leakage and genuinely incomplete reader-facing copy are publication blockers. Format fulfilment for News Brief / Quick Update / What's On is decided deterministically by the application. If you notice a problem there, report it as WARNING only; do not create a FIX for it. General repetition, generic supporting copy, rhythm, theme concentration, duplicated reader prompts, localisation strength, partner overexposure and human-voice concerns are WARNING-level editorial issues. EXCEPTION: FEATURE_DISTINCTIVENESS is a hard FIX because a permanent Feature must not duplicate a Master. Never escalate other editorial concerns to FIX merely because they are widespread.
-
-Do not emit generic PASS findings; if there are no extra editorial problems return {"findings":[]}.
-
-RUNNING ORDER:
+RUNNING ORDER (article bodies are intentionally clipped for this whole-issue pass):
 ${JSON.stringify(compact)}`;
+
+    // Final newsletter QA is a short comparison task. Use a fast text model rather
+    // than the production/article model so the request reliably finishes inside the
+    // serverless response window. The browser sends attempt=1 then attempt=2 on its
+    // automatic retry; the retry deliberately prefers a different fast model.
+    const attempt=Math.max(1,Number(data.attempt)||1);
+    const visible=await listAccessibleModels().catch(()=>[]);
+    const fastOrder=attempt>1
+      ? ['gpt-4o-mini','gpt-4.1-mini','gpt-5.6-luna']
+      : ['gpt-4.1-mini','gpt-4o-mini','gpt-5.6-luna'];
+    const fastModel=fastOrder.find(m=>visible.includes(m)) || process.env.OPENAI_QA_MODEL || 'gpt-5.6-luna';
 
     const response=await createResponse({
       input:prompt,
       useWeb:false,
-      model:process.env.OPENAI_QA_MODEL||process.env.OPENAI_COMPONENT_MODEL||process.env.OPENAI_PRODUCTION_MODEL||'gpt-5.6-luna',
-      timeoutMs:65000
+      model:fastModel,
+      timeoutMs:16000,
+      textFormat:{
+        type:'json_schema',
+        name:'final_newsletter_qa',
+        strict:true,
+        schema:{
+          type:'object',additionalProperties:false,
+          properties:{findings:{type:'array',maxItems:8,items:{
+            type:'object',additionalProperties:false,
+            properties:{
+              severity:{type:'string',enum:['FIX','WARNING']},
+              code:{type:'string'},message:{type:'string'},
+              blocks:{type:'array',items:{type:'string'}},safeFix:{type:'boolean'}
+            },
+            required:['severity','code','message','blocks','safeFix']
+          }}},required:['findings']
+        }
+      }
     });
     const parsed=parseJsonText(outputText(response));
     const raw=Array.isArray(parsed?.findings)?parsed.findings.filter(f=>f&&['FIX','WARNING','PASS'].includes(f.severity)):[];
@@ -97,12 +146,22 @@ ${JSON.stringify(compact)}`;
       if(/entity_identity_mismatch|entity identity mismatch|different (?:venue|business|development|person|story)|title.*(?:seo|slug|body).*(?:conflict|contradict|different)/.test(blob))return true;
       if(/wrong_family_language|wrong family|family leakage|tell spotlight/.test(blob))return true;
       if(/feature_distinctiveness|feature distinctiveness|feature article.*(?:repeat|duplicate|shorten)|repeats.*master article|same evidence.*master/.test(blob))return true;
+      if(/component_not_worth_reading|component not worth reading|supporting (?:component|block).*(?:filler|generic|does not earn|not worth)/.test(blob))return true;
+      if(/unresolved_verification_note|verification placeholder|source-gap note|verify before/.test(blob))return true;
       return false;
     };
-    const findings=raw.map(f=>{
-      if(f.severity==='FIX'&&!permittedHardFix(f))return {...f,severity:'WARNING'};
-      return f;
-    });
+    const supportIds=new Set(compact.filter(b=>String(b.kind||'').toLowerCase()!=='article'&&!b.articleMeta).map(b=>String(b.uid||'')));
+    // v1.18.1 machine-stability rule: model judgement is advisory only.
+    // Automatic mutation may be triggered only by deterministic checks computed above.
+    // This prevents probabilistic whole-issue QA from changing 2 FIX into 4 FIX after a
+    // repair and repeatedly removing otherwise usable supporting blocks.
+    const sanitizedRaw=sanitizeModelFindings(raw,compact,{targetSections:sectionRange,targetMasters:masterRange});
+    const modelFindings=sanitizedRaw.map(f=>({
+      ...f,
+      severity:'WARNING',
+      safeFix:false
+    }));
+    const findings=[...deterministicQuality,...deterministicIntegrity,...modelFindings];
     return json(200,{ok:true,findings});
   }catch(error){
     console.error('final-qa-failed',{message:error?.message,status:error?.status,details:error?.details});

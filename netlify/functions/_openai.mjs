@@ -92,22 +92,63 @@ function preferredModels(available=[],useWeb=false){
   return unique([...matched,...additional]).slice(0,12);
 }
 
-async function requestModel({model,input,useWeb,timeoutMs}){
+async function requestModel({model,input,useWeb,timeoutMs,textFormat}){
   const body={model,input};
+  if(textFormat)body.text={format:textFormat};
   if(useWeb)body.tools=[{type:'web_search'}];
   return openAIRequest('/responses',{method:'POST',body,timeoutMs:timeoutMs|| (useWeb?60000:60000)});
 }
 
 
-export async function createResponse({input,useWeb=false,model='',timeoutMs}={}){
+export function isConcreteModelId(value=''){
+  const v=String(value||'').trim();
+  // Internal strategy/collector labels such as FAST-EVIDENCE-RSS-v1 and
+  // LOCAL-BUSINESS-DISCOVERY-v1 are not OpenAI model ids. Only concrete
+  // API model families may be pinned into a request.
+  return /^(?:gpt-|o\d(?:-|$))/i.test(v);
+}
+
+export function resolveConfiguredModel(value=''){
+  const requested=String(value||'').trim();
+  if(isConcreteModelId(requested))return requested;
+  const configured=[process.env.OPENAI_RESEARCH_MODEL,process.env.OPENAI_PRODUCTION_MODEL,process.env.OPENAI_MODEL,'gpt-5.6-luna']
+    .map(v=>String(v||'').trim())
+    .find(isConcreteModelId);
+  return configured||'';
+}
+
+export async function createJsonResponse({input,useWeb=false,model='',timeoutMs=60000,repairTimeoutMs=22000}={}){
+  const resolvedModel=resolveConfiguredModel(model);
+  const first=await createResponse({input,useWeb,model:resolvedModel,timeoutMs});
+  const raw=outputText(first);
+  try{
+    return {data:parseJsonText(raw),response:first,repaired:false,model:first._model_used||resolvedModel};
+  }catch(error){
+    if(error?.code!=='INVALID_MODEL_JSON')throw error;
+    const repairPrompt=`Repair the following model output into valid JSON only. Preserve the original meaning and keys. Do not add facts, explanations or markdown. If the text was truncated, close the structure conservatively without inventing missing evidence.\n\nBROKEN OUTPUT\n${raw}`;
+    const repaired=await createResponse({input:repairPrompt,useWeb:false,model:first._model_used||resolvedModel,timeoutMs:repairTimeoutMs});
+    const repairedRaw=outputText(repaired);
+    try{
+      return {data:parseJsonText(repairedRaw),response:first,repairResponse:repaired,repaired:true,model:repaired._model_used||first._model_used||resolvedModel};
+    }catch(repairError){
+      const e=new Error(`Structured model output remained invalid after one repair attempt: ${String(repairError?.message||repairError)}`);
+      e.code='INVALID_MODEL_JSON_AFTER_REPAIR';
+      e.cause=repairError;
+      throw e;
+    }
+  }
+}
+
+async function createResponseInner({input,useWeb=false,model='',timeoutMs,textFormat}={}){
   // Production can pin a model that has already succeeded earlier in the same
   // article run. This avoids a second /models lookup and model-shopping loop
   // during the writer stage.
-  const pinnedModel=String(model||'').trim();
+  const requestedModel=String(model||'').trim();
+  const pinnedModel=isConcreteModelId(requestedModel)?requestedModel:'';
   if(pinnedModel){
     const limit=Math.max(5000,Number(timeoutMs)||(useWeb?55000:50000));
     let response,payload;
-    try{({response,payload}=await requestModel({model:pinnedModel,input,useWeb,timeoutMs:limit}));}
+    try{({response,payload}=await requestModel({model:pinnedModel,input,useWeb,timeoutMs:limit,textFormat}));}
     catch(err){
       err.details={...(err.details||{}),useWeb,model:pinnedModel,pinned:true};
       throw err;
@@ -133,7 +174,7 @@ export async function createResponse({input,useWeb=false,model='',timeoutMs}={})
     const remaining=globalTimeoutMs-(Date.now()-started);
     if(remaining<=5000)break;
     let response,payload;
-    try{({response,payload}=await requestModel({model,input,useWeb,timeoutMs:Math.min(useWeb?55000:50000,remaining)}));}
+    try{({response,payload}=await requestModel({model,input,useWeb,timeoutMs:Math.min(useWeb?55000:50000,remaining),textFormat}));}
     catch(err){
       attempts.push({model,status:err.status||0,message:String(err.message||err),code:'timeout_or_network',useWeb});
       if((err.status||0)===408)continue;
@@ -161,11 +202,106 @@ export function outputText(response){
   return parts.join('\n').trim();
 }
 
-export function parseJsonText(text){
-  const raw=String(text||'').trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'');
-  try{return JSON.parse(raw)}catch{
-    const start=raw.indexOf('{'),end=raw.lastIndexOf('}');
-    if(start>=0&&end>start)return JSON.parse(raw.slice(start,end+1));
-    throw new Error('The production model did not return valid JSON.');
+function extractJsonEnvelope(text){
+  const raw=String(text||'');
+  let start=-1;
+  let opener='';
+  for(let i=0;i<raw.length;i++){
+    if(raw[i]==='{'||raw[i]==='['){start=i;opener=raw[i];break}
   }
+  if(start<0)return '';
+  const stack=[];
+  let inString=false,escaped=false;
+  for(let i=start;i<raw.length;i++){
+    const ch=raw[i];
+    if(inString){
+      if(escaped){escaped=false;continue}
+      if(ch==='\\'){escaped=true;continue}
+      if(ch==='"')inString=false;
+      continue;
+    }
+    if(ch==='"'){inString=true;continue}
+    if(ch==='{'||ch==='['){stack.push(ch);continue}
+    if(ch==='}'||ch===']'){
+      const expected=ch==='}'?'{':'[';
+      if(stack[stack.length-1]!==expected)return '';
+      stack.pop();
+      if(stack.length===0)return raw.slice(start,i+1);
+    }
+  }
+  return '';
 }
+
+function removeTrailingJsonCommas(text){
+  const raw=String(text||'');
+  let out='';
+  let inString=false,escaped=false;
+  for(let i=0;i<raw.length;i++){
+    const ch=raw[i];
+    if(inString){
+      out+=ch;
+      if(escaped){escaped=false;continue}
+      if(ch==='\\'){escaped=true;continue}
+      if(ch==='"')inString=false;
+      continue;
+    }
+    if(ch==='"'){inString=true;out+=ch;continue}
+    if(ch===','){
+      let j=i+1;
+      while(j<raw.length&&/\s/.test(raw[j]))j++;
+      if(raw[j]==='}'||raw[j]===']')continue;
+    }
+    out+=ch;
+  }
+  return out;
+}
+
+export function parseJsonText(text){
+  const raw=String(text||'').replace(/^\uFEFF/,'').trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'');
+  const candidates=[];
+  if(raw)candidates.push(raw);
+  const envelope=extractJsonEnvelope(raw);
+  if(envelope&&envelope!==raw)candidates.push(envelope);
+  let lastError=null;
+  for(const candidate of candidates){
+    try{return JSON.parse(candidate)}catch(error){lastError=error}
+    const repaired=removeTrailingJsonCommas(candidate);
+    if(repaired!==candidate){
+      try{return JSON.parse(repaired)}catch(error){lastError=error}
+    }
+  }
+  const error=new Error(lastError?.message||'The production model did not return valid JSON.');
+  error.code='INVALID_MODEL_JSON';
+  throw error;
+}
+
+// ---- ICS usage logging (added 8 Dec 2026): token usage, model and elapsed time per run. No credentials, no content. ----
+export const usageLog={calls:[]};
+export function resetUsage(){usageLog.calls.length=0}
+export async function createResponse(args={}){
+  const t0=Date.now();
+  let payload;
+  try{payload=await createResponseInner(args)}
+  catch(err){
+    try{usageLog.calls.push({model:String(args?.model||''),in:0,out:0,cached:0,reasoning:0,searches:0,web:!!args?.useWeb,ms:Date.now()-t0,failed:true,code:String(err?.code||err?.name||'ERROR').slice(0,40)})}catch{}
+    throw err;
+  }
+  try{
+    const u=payload?.usage||{};
+    const searches=Array.isArray(payload?.output)?payload.output.filter(o=>o?.type==='web_search_call').length:0;
+    usageLog.calls.push({model:String(payload?._model_used||payload?.model||args?.model||''),in:Number(u.input_tokens)||0,out:Number(u.output_tokens)||0,cached:Number(u.input_tokens_details?.cached_tokens)||0,reasoning:Number(u.output_tokens_details?.reasoning_tokens)||0,searches,web:!!args?.useWeb,ms:Date.now()-t0});
+  }catch{/* logging must never affect production */}
+  return payload;
+}
+export function usageSummary(){
+  const c=usageLog.calls;
+  const s={calls:c.length,failed_calls:c.filter(x=>x.failed).length,web_calls:c.filter(x=>x.web).length,web_searches:c.reduce((a,x)=>a+(x.searches||0),0),input_tokens:c.reduce((a,x)=>a+x.in,0),cached_input_tokens:c.reduce((a,x)=>a+(x.cached||0),0),output_tokens:c.reduce((a,x)=>a+x.out,0),reasoning_output_tokens:c.reduce((a,x)=>a+(x.reasoning||0),0),model_seconds:Math.round(c.reduce((a,x)=>a+x.ms,0)/1000),models:[...new Set(c.map(x=>x.model).filter(Boolean))]};
+  try{
+    const table=JSON.parse(process.env.ICS_PRICE_TABLE||'{}');   // {"model":{"in_per_m":0,"out_per_m":0,"currency":"USD"}} set only from the provider's published price list
+    let cost=0,priced=true;
+    for(const x of c){const p=table[x.model];if(!p){priced=false;break}cost+=x.in/1e6*p.in_per_m+x.out/1e6*p.out_per_m}
+    if(c.length&&priced)s.estimated_cost=Number(cost.toFixed(4)),s.currency=(Object.values(table)[0]||{}).currency||'USD';
+  }catch{}
+  return s;
+}
+export function usageLine(){try{return 'Usage: '+JSON.stringify(usageSummary())}catch{return 'Usage: unavailable'}}
