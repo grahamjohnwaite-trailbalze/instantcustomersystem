@@ -76,20 +76,39 @@ export function moneyTraceability(packageText='',research=null,sources=[]){
   return {materialMoney,evidenceMoney,supported,unsupported:materialMoney.filter(x=>!supported.has(x))};
 }
 
+// Scope-aware validation (patch v3, 13 Dec 2026). A brief declares its scope on the FIRST line of the existing 'Local Proof Needed'
+// field as `SCOPE: UNIVERSAL|NATIONAL|JURISDICTION|ADAPTABLE|LOCAL`. UNIVERSAL, NATIONAL and JURISDICTION articles are not failed for lacking
+// local facts (local proof is not the right test for a rule that is the same in every place). ADAPTABLE, LOCAL and any brief with no declaration
+// keep the existing behaviour exactly. Every other safeguard (evidence, jurisdiction, independent review, writer QA) is unchanged.
+export function declaredScope(fields={}){
+  const m=text(fields['Local Proof Needed']).match(/^\s*SCOPE:\s*(UNIVERSAL|NATIONAL|JURISDICTION|ADAPTABLE|LOCAL)\b/i);
+  return m?m[1].toUpperCase():'';
+}
+export function scopeExemptsLocalProof(fields={}){return ['UNIVERSAL','NATIONAL','JURISDICTION'].includes(declaredScope(fields))}
+
 export function requiresStrongLocalIdentity(fields={}){
+  if(scopeExemptsLocalProof(fields))return false;
   const proof=text(fields['Local Proof Needed']).toLowerCase();
   const evidence=text(fields['Evidence Required']).toLowerCase();
   const contract=`${proof} ${evidence}`;
   if(!contract)return false;
   // Hard local identity is required only when the approved contract explicitly asks for
   // local entities/examples/figures, not merely because the publication itself is local.
-  return /\b(named|local (?:business|businesses|venue|venues|place|places|example|examples|price|prices|road|roads|development|developments|case study|case studies)|specific (?:local|place|venue|business)|current (?:local )?(?:prices|menus|listings)|in[- ]area)\b/i.test(contract);
+  // Patch v3: a trigger phrase that is itself negated ("No named agents", "do not use named venues") is an instruction NOT to name, not a demand for named proof.
+  const re=/\b(named|local (?:business|businesses|venue|venues|place|places|example|examples|price|prices|road|roads|development|developments|case study|case studies)|specific (?:local|place|venue|business)|current (?:local )?(?:prices|menus|listings)|in[- ]area)\b/gi;
+  for(const m of contract.matchAll(re)){
+    const before=contract.slice(Math.max(0,m.index-28),m.index);
+    if(/\b(?:no|not|never|nor|without|avoid|don'?t|cannot|can'?t|neither)\b[^.;\n]*$/i.test(before))continue;
+    return true;
+  }
+  return false;
 }
 
 export function localIdentityDecision(fields={},pkg=null){
   const local=Number(pkg?.quality_scores?.local_identity);
   if(!Number.isFinite(local))return {pass:true,required:false,score:null};
   const required=requiresStrongLocalIdentity(fields);
+  if(scopeExemptsLocalProof(fields))return {pass:true,required:false,score:local,scope:declaredScope(fields),note:`Declared scope ${declaredScope(fields)}: local identity score ${local}/10 is not a pass/fail test for this scope.`};
   if(required&&local<8)return {pass:false,required:true,score:local,reason:`Local identity score ${local}/10 is below the READY threshold of 8 for a brief that explicitly requires strong local proof.`};
   return {pass:true,required,score:local};
 }

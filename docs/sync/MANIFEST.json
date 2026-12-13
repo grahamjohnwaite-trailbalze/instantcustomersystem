@@ -51,7 +51,7 @@
   "netlify/functions/_newsletter-qa-integrity-core.mjs": "72efec5cbe3390628eecad635507f8a15b7ea0d0698fdee0af9f056145d2c24e",
   "netlify/functions/_openai.mjs": "2bd9da5e12c132d60ba6b44e2f0a9b13ffaf64a7172f7464bbe7b48753b44c3a",
   "netlify/functions/_production-contract.mjs": "fa52b65da15892d57fa8f97aff921b3c630b530148c4c4bbd9d33273b9ffbc8e",
-  "netlify/functions/_qa-contract-core.mjs": "6acaa6c5ca5baa679263f28a9b305fcdd5ee79b6e4d188021e94202653ce3290",
+  "netlify/functions/_qa-contract-core.mjs": "dab5ea88d0cc7d0baee23b766dc2de31fe1c2ed3ead527c6ddce11cfe1fda189",
   "netlify/functions/_research-source-bank.mjs": "d69c10fd7f357cb8644d7abc66ca14959268e02907034a973b8da501c998d5e8",
   "netlify/functions/_review-precision.mjs": "4c7c45f1648e97164eaaa1ef3cb2345d7f7bfe5c48f8f577a0161d35bed72e80",
   "netlify/functions/_source-router-v390.mjs": "93d22c91a9f0f831e6c7bb6027653fcc4f57002264ef84bc515e40f8e96f2638",
@@ -144,5 +144,15 @@
   "OPENAI_RESEARCH_MODEL",
   "OPENAI_WRITER_MODEL",
   "PUBLICATION_WRITEBACK_KEY"
- ]
+ ],
+ "patch_v3": {
+  "applied": "2026-12-13",
+  "deploy": "6b1e9a14ad49fb5985ae8a6b",
+  "previous_production_deploy_(rollback)": "6b1d47f14db254e4ba9ae239",
+  "file": "netlify/functions/_qa-contract-core.mjs",
+  "sha256_before": "6acaa6c5ca5baa679263f28a9b305fcdd5ee79b6e4d188021e94202653ce3290",
+  "sha256_after": "dab5ea88d0cc7d0baee23b766dc2de31fe1c2ed3ead527c6ddce11cfe1fda189",
+  "summary": "Scope-aware local-proof gate (SCOPE: UNIVERSAL|NATIONAL|JURISDICTION skip the local-identity score; ADAPTABLE, LOCAL, undeclared unchanged) and negation-aware named-example detection. Tests: dev/scope-gate-test.mjs (21 checks)."
+ },
+ "source_of_note": "Initial sync matched deploy 6b1d47f14db254e4ba9ae239; commit after it adds patch v3, matching deploy 6b1e9a14ad49fb5985ae8a6b"
 }

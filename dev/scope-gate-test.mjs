@@ -1,0 +1,26 @@
+// Offline test of patch v3 (scope-aware local proof). Usage: node scope-gate-test.mjs <dir containing _qa-contract-core.mjs>
+import {pathToFileURL} from 'node:url';import path from 'node:path';
+const M=await import(pathToFileURL(path.resolve(process.argv[2],'_qa-contract-core.mjs')).href);
+let bad=0;const ok=(n,c)=>{console.log(c?'PASS':'FAIL',n);bad+=!c};
+const pl01='Reader context: landlords. Use ONLY the GOV.UK facts below. No named agents, solicitors or lenders.';
+const pkg={quality_scores:{local_identity:7}};
+const dec=(proof,ev='',p=pkg)=>M.localIdentityDecision({'Local Proof Needed':proof,'Evidence Required':ev},p);
+ok('undeclared brief demanding named venues: gate required (unchanged)',M.requiresStrongLocalIdentity({'Local Proof Needed':'Use named local venues.'}));
+ok('undeclared, genuine named requirement, score 7: still fails (unchanged)',dec('Use named local venues.').pass===false);
+for(const s of ['NATIONAL','UNIVERSAL','JURISDICTION','national'])ok(`SCOPE: ${s}, score 7: passes without local proof`,dec(`SCOPE: ${s}. Use named local venues.`).pass===true&&dec(`SCOPE: ${s}. Use named local venues.`).required===false);
+ok('SCOPE: LOCAL, score 7, named venues required: still fails',dec('SCOPE: LOCAL. Use named local venues and current local prices.').pass===false);
+ok('SCOPE: ADAPTABLE keeps existing behaviour (named wording, score 7 fails)',dec('SCOPE: ADAPTABLE. Use named local venues.').pass===false);
+ok('SCOPE: ADAPTABLE without explicit local wording passes as before',dec('SCOPE: ADAPTABLE. General guidance.').pass===true);
+ok('declaration must be on the first line: buried token is ignored',dec('Some text. SCOPE: NATIONAL. Use named local venues.').pass===false);
+ok('declaration in Evidence Required only is ignored (no side door)',dec('Use named local venues.','SCOPE: NATIONAL').pass===false);
+ok('LOCAL with score 9 passes',dec('SCOPE: LOCAL. named local venues',' ',{quality_scores:{local_identity:9}}).pass===true);
+ok('no score present: passes as before',M.localIdentityDecision({'Local Proof Needed':'SCOPE: LOCAL named venues'},{}).pass===true);
+ok('decision reports the declared scope',dec('SCOPE: NATIONAL. x').scope==='NATIONAL');
+ok('negated "No named agents" is not a named-proof requirement',!M.requiresStrongLocalIdentity({'Local Proof Needed':pl01}));
+ok('negated, score 7, undeclared: passes',dec(pl01).pass===true);
+ok('"do not use named venues" is negated',!M.requiresStrongLocalIdentity({'Local Proof Needed':'Do not use named venues or prices.'}));
+ok('"Use named local venues, do not invent" still requires proof',M.requiresStrongLocalIdentity({'Local Proof Needed':'Use named local venues, do not invent facts.'}));
+ok('"Named venues required" still requires proof',M.requiresStrongLocalIdentity({'Local Proof Needed':'Named venues required.'}));
+ok('negation in an earlier sentence does not leak',M.requiresStrongLocalIdentity({'Local Proof Needed':'No padding. Use named local venues.'}));
+ok('LOCAL, genuine named requirement, score 7 still fails',dec('SCOPE: LOCAL. Not generic copy. Use named local venues.').pass===false);
+process.exit(bad?1:0);
